@@ -53,7 +53,7 @@
         <div>
           <h2 class="text-base font-semibold text-white">1. Paste Google Drive Folder / File Links</h2>
           <p class="text-xs text-slate-400 mt-0.5">
-            Set Drive folder or files to <span class="text-indigo-400 font-medium">"Anyone with the link can view"</span>. Scanned PDFs & images are automatically read with OCR.
+            Set Drive folder or files to <span class="text-indigo-400 font-medium">"Anyone with the link can view"</span>. Each PDF is scanned individually with OCR.
           </p>
         </div>
         <span class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 w-fit">
@@ -69,20 +69,20 @@
             class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
 
           <details class="text-xs text-slate-400 pt-1">
-            <summary class="cursor-pointer hover:text-slate-200 select-none">Optional: OCR & AI API Keys (for large scanned PDFs) or extra text</summary>
+            <summary class="cursor-pointer hover:text-slate-200 select-none">Optional: OCR & AI API Keys (recommended for scanned PDFs) or extra text</summary>
             <div class="mt-3 space-y-3 bg-slate-950/70 p-3.5 rounded-xl border border-slate-800">
               <div>
-                <label class="block text-xs font-medium text-slate-300 mb-1">Gemini API Key (Recommended for large/multi-page scanned PDFs)</label>
-                <input id="geminiKey" type="password" placeholder="AIza... (optional)"
+                <label class="block text-xs font-medium text-slate-300 mb-1">Gemini API Key (paste your AQ... key here if not set in Vercel)</label>
+                <input id="geminiKey" type="password" placeholder="AQ.... (optional)"
                   class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               </div>
               <div>
-                <label class="block text-xs font-medium text-slate-300 mb-1">OCR.space API Key (Optional — leave blank to use built-in free OCR)</label>
+                <label class="block text-xs font-medium text-slate-300 mb-1">OCR.space API Key (optional fallback)</label>
                 <input id="ocrKey" type="password" placeholder="K8... (optional)"
                   class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               </div>
               <div>
-                <label class="block text-xs font-medium text-slate-300 mb-1">Extra Questions / Syllabus Text (Optional)</label>
+                <label class="block text-xs font-medium text-slate-300 mb-1">Extra Questions / Syllabus Text (optional)</label>
                 <textarea id="pastedText" rows="3" placeholder="Paste additional questions or syllabus topics..."
                   class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
               </div>
@@ -111,11 +111,21 @@
         </div>
       </form>
 
+      <!-- Live Progress Bar -->
+      <div id="progressBox" class="hidden mt-4 rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-2">
+        <div class="flex items-center justify-between text-xs">
+          <span id="progressText" class="text-indigo-300 font-medium">Starting...</span>
+          <span id="progressPct" class="text-slate-400">0%</span>
+        </div>
+        <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+          <div id="progressBar" class="h-full bg-indigo-500 transition-all duration-300" style="width: 0%"></div>
+        </div>
+      </div>
+
       <div id="alertBox" class="hidden mt-4 rounded-xl p-3.5 text-xs border"></div>
     </section>
 
     <section id="resultsSection" class="hidden space-y-6">
-
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4">
           <p class="text-xs text-slate-400">Documents Analyzed</p>
@@ -205,6 +215,10 @@
     const fileInput = document.getElementById("fileInput");
     const fileCountLabel = document.getElementById("fileCountLabel");
     const alertBox = document.getElementById("alertBox");
+    const progressBox = document.getElementById("progressBox");
+    const progressText = document.getElementById("progressText");
+    const progressPct = document.getElementById("progressPct");
+    const progressBar = document.getElementById("progressBar");
     const resultsSection = document.getElementById("resultsSection");
     const submitBtn = document.getElementById("submitBtn");
     const submitBtnText = document.getElementById("submitBtnText");
@@ -220,6 +234,35 @@
         : "Multiple files supported";
     });
 
+    async function safeFetchJson(url, options = {}) {
+      const res = await fetch(url, options);
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch (_) {
+        const clean = rawText.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+        throw new Error(`HTTP ${res.status}: ${clean || "Server timed out or returned non-JSON response."}`);
+      }
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.warnings = data.warnings || [];
+        throw err;
+      }
+      return data;
+    }
+
+    function updateProgress(pct, label) {
+      progressBox.classList.remove("hidden");
+      progressBar.style.width = `${pct}%`;
+      progressPct.textContent = `${Math.round(pct)}%`;
+      progressText.textContent = label;
+    }
+
+    function hideProgress() {
+      progressBox.classList.add("hidden");
+    }
+
     function showAlert(message, type = "error", warnings = []) {
       alertBox.classList.remove("hidden", "bg-rose-950/60", "border-rose-700", "text-rose-200", "bg-amber-950/60", "border-amber-700", "text-amber-200");
       if (type === "error") {
@@ -227,7 +270,7 @@
       } else {
         alertBox.classList.add("bg-amber-950/60", "border-amber-700", "text-amber-200");
       }
-      let html = `<p class="font-medium">${message}</p>`;
+      let html = `<p class="font-medium">${escapeHtml(message)}</p>`;
       if (warnings.length) {
         html += `<ul class="list-disc list-inside mt-1.5 space-y-0.5 opacity-90">${warnings.map(w => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`;
       }
@@ -246,11 +289,11 @@
         .replace(/"/g, "&quot;");
     }
 
-    function setLoading(isLoading) {
+    function setLoading(isLoading, label = "Processing...") {
       submitBtn.disabled = isLoading;
       demoBtn.disabled = isLoading;
       submitBtnText.innerHTML = isLoading
-        ? `<svg class="animate-spin h-4 w-4 text-white inline mr-1" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg> Fetching Folder & Running OCR...`
+        ? `<svg class="animate-spin h-4 w-4 text-white inline mr-1" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg> ${escapeHtml(label)}`
         : "Scan Folder, Run OCR & Predict";
     }
 
@@ -258,29 +301,105 @@
       e.preventDefault();
       hideAlert();
 
-      const fd = new FormData();
-      fd.append("drive_links", document.getElementById("driveLinks").value);
-      fd.append("pasted_text", document.getElementById("pastedText").value);
-      fd.append("gemini_key", document.getElementById("geminiKey").value);
-      fd.append("ocr_key", document.getElementById("ocrKey").value);
-      for (const f of fileInput.files) {
-        fd.append("files", f);
-      }
+      const driveLinks = document.getElementById("driveLinks").value.trim();
+      const pastedText = document.getElementById("pastedText").value.trim();
+      const geminiKey = document.getElementById("geminiKey").value.trim();
+      const ocrKey = document.getElementById("ocrKey").value.trim();
+      const localFiles = Array.from(fileInput.files || []);
 
-      setLoading(true);
+      const documents = [];
+      const warnings = [];
+
+      setLoading(true, "Connecting...");
       try {
-        const res = await fetch("/api/analyze", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) {
-          showAlert(data.error || "Analysis failed.", "error", data.warnings || []);
+        // Step 1: Discover Drive folder / file items
+        let remoteItems = [];
+        if (driveLinks) {
+          updateProgress(8, "Scanning Google Drive links / folders...");
+          const discFd = new FormData();
+          discFd.append("drive_links", driveLinks);
+          const discData = await safeFetchJson("/api/discover", { method: "POST", body: discFd });
+          remoteItems = discData.items || [];
+          if (discData.warnings) warnings.push(...discData.warnings);
+        }
+
+        const totalTasks = remoteItems.length + localFiles.length;
+        let completed = 0;
+
+        // Step 2a: Extract & OCR each Drive file one by one
+        for (const item of remoteItems) {
+          completed++;
+          const pct = 10 + (completed / Math.max(totalTasks, 1)) * 75;
+          updateProgress(pct, `Reading (${completed}/${totalTasks}): ${item.name || "Drive File"}...`);
+
+          const fd = new FormData();
+          fd.append("url", item.url);
+          if (item.name) fd.append("name", item.name);
+          if (geminiKey) fd.append("gemini_key", geminiKey);
+          if (ocrKey) fd.append("ocr_key", ocrKey);
+
+          try {
+            const resData = await safeFetchJson("/api/extract-one", { method: "POST", body: fd });
+            if (resData.warnings) warnings.push(...resData.warnings);
+            if (resData.document) documents.push(resData.document);
+          } catch (itemErr) {
+            warnings.push(`Failed '${item.name || item.url}': ${itemErr.message}`);
+          }
+        }
+
+        // Step 2b: Extract & OCR each local uploaded file one by one
+        for (const f of localFiles) {
+          completed++;
+          const pct = 10 + (completed / Math.max(totalTasks, 1)) * 75;
+          updateProgress(pct, `Reading (${completed}/${totalTasks}): ${f.name}...`);
+
+          const fd = new FormData();
+          fd.append("file", f);
+          if (geminiKey) fd.append("gemini_key", geminiKey);
+          if (ocrKey) fd.append("ocr_key", ocrKey);
+
+          try {
+            const resData = await safeFetchJson("/api/extract-one", { method: "POST", body: fd });
+            if (resData.warnings) warnings.push(...resData.warnings);
+            if (resData.document) documents.push(resData.document);
+          } catch (fileErr) {
+            warnings.push(`Failed '${f.name}': ${fileErr.message}`);
+          }
+        }
+
+        // Optional pasted text
+        if (pastedText.length >= 30) {
+          documents.push({ name: "Pasted Notes / Questions", source: "Manual Input", text: pastedText, ocr_method: null });
+        }
+
+        if (!documents.length) {
+          hideProgress();
+          showAlert(
+            "No readable documents were loaded. Check your Google Drive sharing ('Anyone with the link') or paste your Gemini API key in Optional Settings.",
+            "error",
+            warnings
+          );
           return;
         }
-        if (data.warnings && data.warnings.length) {
-          showAlert("Analysis completed with notices:", "warning", data.warnings);
+
+        // Step 3: Run Prediction & Charts
+        updateProgress(92, `Analyzing ${documents.length} document(s) & estimating questions...`);
+        const predData = await safeFetchJson("/api/predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ documents, gemini_key: geminiKey }),
+        });
+
+        const allWarnings = [...warnings, ...(predData.warnings || [])];
+        if (allWarnings.length) {
+          showAlert("Analysis completed with notices:", "warning", allWarnings);
         }
-        renderDashboard(data);
+        updateProgress(100, "Done!");
+        setTimeout(hideProgress, 900);
+        renderDashboard(predData);
       } catch (err) {
-        showAlert("Server connection error: " + err.message, "error");
+        hideProgress();
+        showAlert(err.message || "Unexpected error.", "error", err.warnings || warnings);
       } finally {
         setLoading(false);
       }
@@ -288,10 +407,9 @@
 
     demoBtn.addEventListener("click", async () => {
       hideAlert();
-      setLoading(true);
+      setLoading(true, "Loading demo...");
       try {
-        const res = await fetch("/api/demo");
-        const data = await res.json();
+        const data = await safeFetchJson("/api/demo");
         renderDashboard(data);
       } catch (err) {
         showAlert("Could not load demo: " + err.message, "error");
