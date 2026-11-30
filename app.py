@@ -107,7 +107,7 @@ def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_p
 def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
     """Use Gemini 3.8 Flash multimodal API to perform accurate OCR on PDFs or images."""
     headers = {
-        "x-goog-api-key": gemini_key.strip(),
+        "AQ.Ab8RN6KjTW5IyWtknFPjqW-V7wguwCMrPK__8blfpv-toVr_ug": gemini_key.strip(),
         "Content-Type": "application/json",
     }
 
