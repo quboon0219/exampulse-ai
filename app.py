@@ -17,6 +17,7 @@ app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
 MAX_FOLDER_FILES = 12      # Keeps folder + OCR processing within Vercel limits
 MAX_OCR_SPACE_CHUNKS = 4   # Up to 12 pages per PDF via free OCR.space batching
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
 
 STOPWORDS = {
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -80,7 +81,6 @@ def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_p
 
         if pages_in_chunk >= max_pages_per_chunk or size >= max_bytes_per_chunk:
             if size > max_bytes_per_chunk and pages_in_chunk > 1:
-                # Step back 1 page so chunk stays under byte limit
                 prev_writer = PdfWriter()
                 for idx in range(len(writer.pages) - 1):
                     prev_writer.add_page(writer.pages[idx])
@@ -106,7 +106,10 @@ def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_p
 
 def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
     """Use Gemini 3.8 Flash multimodal API to perform accurate OCR on PDFs or images."""
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={gemini_key.strip()}"
+    headers = {
+        "x-goog-api-key": gemini_key.strip(),
+        "Content-Type": "application/json",
+    }
 
     if mime_type == "application/pdf" and len(file_bytes) > 14 * 1024 * 1024:
         chunks = _split_pdf_for_limit(file_bytes, max_pages_per_chunk=12, max_bytes_per_chunk=14 * 1024 * 1024)
@@ -135,7 +138,7 @@ def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
             }],
             "generationConfig": {"temperature": 0.1},
         }
-        resp = requests.post(endpoint, json=payload, timeout=45)
+        resp = requests.post(GEMINI_ENDPOINT, headers=headers, json=payload, timeout=45)
         if resp.status_code >= 400:
             raise RuntimeError(f"Gemini OCR HTTP {resp.status_code}: {resp.text[:180]}")
         data = resp.json()
@@ -174,20 +177,22 @@ def _call_ocr_space(file_bytes: bytes, filename: str, filetype: str, mime: str, 
     return "\n".join(item.get("ParsedText", "").strip() for item in parsed if item.get("ParsedText"))
 
 
-def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str) -> tuple[str, str | None]:
+def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str):
     """Split PDF into <950KB / 3-page batches and run OCR.space Engine 2."""
     key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
     chunks = _split_pdf_for_limit(pdf_bytes, max_pages_per_chunk=3, max_bytes_per_chunk=920 * 1024)
 
     notice = None
     if len(chunks) > MAX_OCR_SPACE_CHUNKS:
-        notice = f"'{filename}' is large; free OCR.space scanned the first {MAX_OCR_SPACE_CHUNKS * 3} pages (add a Gemini API key for full unlimited-page OCR)."
+        notice = (
+            f"'{filename}' is large; free OCR.space scanned the first {MAX_OCR_SPACE_CHUNKS * 3} pages "
+            "(save a Gemini API key in Vercel for unlimited-page OCR)."
+        )
         chunks = chunks[:MAX_OCR_SPACE_CHUNKS]
 
     texts = []
     for idx, chunk in enumerate(chunks):
         if len(chunk) > 1000 * 1024:
-            # If even 1 PDF page > 1MB, try extracting its embedded image directly
             try:
                 page_reader = PdfReader(io.BytesIO(chunk))
                 imgs = page_reader.pages[0].images
@@ -202,7 +207,7 @@ def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str) -> tup
                     continue
             except Exception:
                 pass
-            notice = f"A scanned page in '{filename}' exceeded OCR.space's 1MB free limit. Add a free Gemini API key to OCR large scans."
+            notice = f"A scanned page in '{filename}' exceeded OCR.space's 1MB free limit. Add a Gemini API key to OCR large scans."
             continue
 
         t = _call_ocr_space(chunk, f"{filename}_part{idx + 1}.pdf", "PDF", "application/pdf", key)
@@ -223,8 +228,16 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
         )
         ext = "PNG" if "png" in mime else "JPG"
         if gemini_key:
-            text = ocr_with_gemini(data, mime, gemini_key)
-            return text, "Gemini Image OCR", None
+            try:
+                text = ocr_with_gemini(data, mime, gemini_key)
+                return text, "Gemini Image OCR", None
+            except Exception as exc:
+                key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
+                if len(data) <= 1000 * 1024:
+                    text = _call_ocr_space(data, filename, ext, mime, key)
+                    return text, "OCR.space Image OCR", f"Gemini Image OCR fallback ({exc})."
+                return "", None, f"Image OCR failed for '{filename}': {exc}"
+
         key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
         if len(data) > 1000 * 1024:
             return "", None, f"Image '{filename}' is over 1MB for free OCR.space. Add a Gemini API key to OCR large images."
@@ -244,17 +257,18 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
         if not needs_ocr:
             return native_text, None, None
 
-        # Run OCR on scanned PDF
         if gemini_key:
             try:
                 ocr_text = ocr_with_gemini(data, "application/pdf", gemini_key)
                 combined = ocr_text if len(ocr_text) >= len(native_text) else f"{native_text}\n{ocr_text}"
                 return combined, "Gemini PDF OCR", None
             except Exception as exc:
-                # Fall back to OCR.space if Gemini OCR errored
-                ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
-                warn = f"Gemini OCR fallback for '{filename}' ({exc})."
-                return (ocr_text or native_text), "OCR.space PDF OCR", (notice or warn)
+                try:
+                    ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
+                    warn = f"Gemini OCR fallback for '{filename}' ({exc})."
+                    return (ocr_text or native_text), "OCR.space PDF OCR", (notice or warn)
+                except Exception as exc2:
+                    return native_text, None, f"OCR failed for '{filename}': Gemini ({exc}); OCR.space ({exc2})."
 
         try:
             ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
@@ -262,7 +276,7 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
             return combined, "OCR.space PDF OCR", notice
         except Exception as exc:
             return native_text, None, (
-                f"OCR failed for scanned PDF '{filename}' ({exc}). Tip: Add a free Gemini API key or OCR.space API key in Optional Settings."
+                f"OCR failed for scanned PDF '{filename}' ({exc}). Tip: Add a free Gemini API key or OCR.space API key."
             )
 
     # 3. DOCX files
@@ -875,18 +889,22 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
         f"MATERIALS:\n{corpus}"
     )
 
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={api_key.strip()}"
+    headers = {
+        "x-goog-api-key": api_key.strip(),
+        "Content-Type": "application/json",
+    }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
     }
 
-    resp = requests.post(endpoint, json=payload, timeout=35)
+    resp = requests.post(GEMINI_ENDPOINT, headers=headers, json=payload, timeout=35)
     if resp.status_code >= 400:
         raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:200]}")
 
     data = resp.json()
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+    raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
     parsed = json.loads(raw_text)
 
     if parsed.get("topics") and parsed.get("predicted_questions"):
@@ -1019,21 +1037,3 @@ def api_demo():
             """,
         },
         {
-            "name": "Past_Paper_2025.txt",
-            "source": "Demo Drive Link 3",
-            "ocr_method": None,
-            "text": """
-            Q1. Analyze how DNS resolution works and explain HTTP/2 multiplexing advantages. [10 marks]
-            Q2. Explain deadlock detection and concurrency control using two-phase locking in database systems. [15 marks]
-            Q3. Calculate subnet masks and CIDR IP addressing blocks for an enterprise network. [15 marks]
-            Q4. Discuss public-key cryptography digital signatures and TLS handshake security. [15 marks]
-            """,
-        },
-    ]
-    result = analyze_with_nlp(demo_docs)
-    result["warnings"] = []
-    return jsonify(result)
-
-
-if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
