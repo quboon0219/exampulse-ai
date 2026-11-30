@@ -4,7 +4,6 @@ import json
 import os
 import re
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -15,9 +14,9 @@ from pypdf import PdfReader, PdfWriter
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
-MAX_FOLDER_FILES = 12      # Keeps folder + OCR processing within Vercel limits
-MAX_OCR_SPACE_CHUNKS = 4   # Up to 12 pages per PDF via free OCR.space batching
-GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+MAX_FOLDER_FILES = 12
+MAX_OCR_SPACE_CHUNKS = 4
+GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite")
 
 STOPWORDS = {
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -60,12 +59,38 @@ SKIPPED_MIMES = {
 OCR_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc):
+    return jsonify({"error": f"Server error: {exc}"}), 500
+
+
 # ---------------------------------------------------------------------------
-# OCR Helpers (Gemini PDF/Image OCR + OCR.space Free Chunked Fallback)
+# Gemini & OCR Helpers
 # ---------------------------------------------------------------------------
 
+def _post_gemini(payload: dict, api_key: str, timeout: int = 45):
+    """Call Gemini REST API using x-goog-api-key header with model fallback on 404."""
+    headers = {
+        "x-goog-api-key": api_key.strip(),
+        "Content-Type": "application/json",
+    }
+    last_error = "No Gemini model available."
+
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 404:
+            last_error = f"Model {model} returned 404"
+            continue
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:220]}")
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"], model
+
+    raise RuntimeError(last_error)
+
+
 def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_per_chunk: int):
-    """Split a PDF into smaller PDF byte chunks using pypdf."""
     reader = PdfReader(io.BytesIO(pdf_bytes))
     chunks = []
     writer = PdfWriter()
@@ -105,12 +130,6 @@ def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_p
 
 
 def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
-    """Use Gemini 3.8 Flash multimodal API to perform accurate OCR on PDFs or images."""
-    headers = {
-        "AQ.Ab8RN6KjTW5IyWtknFPjqW-V7wguwCMrPK__8blfpv-toVr_ug": gemini_key.strip(),
-        "Content-Type": "application/json",
-    }
-
     if mime_type == "application/pdf" and len(file_bytes) > 14 * 1024 * 1024:
         chunks = _split_pdf_for_limit(file_bytes, max_pages_per_chunk=12, max_bytes_per_chunk=14 * 1024 * 1024)
     else:
@@ -138,11 +157,7 @@ def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
             }],
             "generationConfig": {"temperature": 0.1},
         }
-        resp = requests.post(GEMINI_ENDPOINT, headers=headers, json=payload, timeout=45)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Gemini OCR HTTP {resp.status_code}: {resp.text[:180]}")
-        data = resp.json()
-        txt = data["candidates"][0]["content"]["parts"][0]["text"]
+        txt, _ = _post_gemini(payload, gemini_key, timeout=45)
         if txt:
             extracted_parts.append(txt.strip())
 
@@ -178,7 +193,6 @@ def _call_ocr_space(file_bytes: bytes, filename: str, filetype: str, mime: str, 
 
 
 def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str):
-    """Split PDF into <950KB / 3-page batches and run OCR.space Engine 2."""
     key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
     chunks = _split_pdf_for_limit(pdf_bytes, max_pages_per_chunk=3, max_bytes_per_chunk=920 * 1024)
 
@@ -186,7 +200,7 @@ def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str):
     if len(chunks) > MAX_OCR_SPACE_CHUNKS:
         notice = (
             f"'{filename}' is large; free OCR.space scanned the first {MAX_OCR_SPACE_CHUNKS * 3} pages "
-            "(save a Gemini API key in Vercel for unlimited-page OCR)."
+            "(add a Gemini API key for unlimited-page OCR)."
         )
         chunks = chunks[:MAX_OCR_SPACE_CHUNKS]
 
@@ -207,7 +221,7 @@ def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str):
                     continue
             except Exception:
                 pass
-            notice = f"A scanned page in '{filename}' exceeded OCR.space's 1MB free limit. Add a Gemini API key to OCR large scans."
+            notice = f"A scanned page in '{filename}' exceeded OCR.space's 1MB free limit. Add a Gemini API key."
             continue
 
         t = _call_ocr_space(chunk, f"{filename}_part{idx + 1}.pdf", "PDF", "application/pdf", key)
@@ -218,10 +232,9 @@ def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str):
 
 
 def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = "", gemini_key: str = "", ocr_key: str = ""):
-    """Extract text from PDF/DOCX/TXT/Images, automatically running OCR on scanned PDFs and images."""
     lower_name = filename.lower()
 
-    # 1. Image files inside folders (JPG, PNG, WEBP) -> Direct OCR
+    # 1. Image files
     if lower_name.endswith(OCR_IMAGE_EXTS) or content_type.startswith("image/"):
         mime = content_type if content_type.startswith("image/") else (
             "image/png" if lower_name.endswith(".png") else "image/jpeg"
@@ -232,19 +245,18 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
                 text = ocr_with_gemini(data, mime, gemini_key)
                 return text, "Gemini Image OCR", None
             except Exception as exc:
-                key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
-                if len(data) <= 1000 * 1024:
-                    text = _call_ocr_space(data, filename, ext, mime, key)
-                    return text, "OCR.space Image OCR", f"Gemini Image OCR fallback ({exc})."
-                return "", None, f"Image OCR failed for '{filename}': {exc}"
+                if len(data) <= 1000 * 1024 and ocr_key:
+                    text = _call_ocr_space(data, filename, ext, mime, ocr_key)
+                    return text, "OCR.space Image OCR", f"Gemini OCR note for '{filename}': {exc}"
+                return "", None, f"Gemini Image OCR error for '{filename}': {exc}"
 
         key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
         if len(data) > 1000 * 1024:
-            return "", None, f"Image '{filename}' is over 1MB for free OCR.space. Add a Gemini API key to OCR large images."
+            return "", None, f"Image '{filename}' is over 1MB for free OCR.space. Add a Gemini API key."
         text = _call_ocr_space(data, filename, ext, mime, key)
         return text, "OCR.space Image OCR", None
 
-    # 2. PDF files -> Try native text first, automatically fall back to OCR for scanned pages
+    # 2. PDF files
     if data.startswith(b"%PDF") or lower_name.endswith(".pdf") or "pdf" in content_type:
         reader = PdfReader(io.BytesIO(data))
         num_pages = max(len(reader.pages), 1)
@@ -263,12 +275,12 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
                 combined = ocr_text if len(ocr_text) >= len(native_text) else f"{native_text}\n{ocr_text}"
                 return combined, "Gemini PDF OCR", None
             except Exception as exc:
+                # Only try OCR.space if user provided an OCR.space key or fallback
                 try:
                     ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
-                    warn = f"Gemini OCR fallback for '{filename}' ({exc})."
-                    return (ocr_text or native_text), "OCR.space PDF OCR", (notice or warn)
+                    return (ocr_text or native_text), "OCR.space PDF OCR", f"Gemini OCR failed for '{filename}' ({exc}); used OCR.space instead."
                 except Exception as exc2:
-                    return native_text, None, f"OCR failed for '{filename}': Gemini ({exc}); OCR.space ({exc2})."
+                    return native_text, None, f"OCR failed for '{filename}' — Gemini: ({exc}) | OCR.space: ({exc2})."
 
         try:
             ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
@@ -276,10 +288,10 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
             return combined, "OCR.space PDF OCR", notice
         except Exception as exc:
             return native_text, None, (
-                f"OCR failed for scanned PDF '{filename}' ({exc}). Tip: Add a free Gemini API key or OCR.space API key."
+                f"OCR failed for scanned PDF '{filename}' ({exc}). Paste a Gemini API key in Optional Settings."
             )
 
-    # 3. DOCX files
+    # 3. DOCX
     if data.startswith(b"PK\x03\x04") or lower_name.endswith(".docx") or "wordprocessingml" in content_type:
         doc = Document(io.BytesIO(data))
         parts = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -300,7 +312,7 @@ def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = ""
 
 
 # ---------------------------------------------------------------------------
-# Google Drive File & Folder Fetching Helpers
+# Google Drive Discovery & Single File Fetching
 # ---------------------------------------------------------------------------
 
 def extract_folder_id(url: str):
@@ -438,7 +450,7 @@ def _scrape_folder_items(folder_id: str, resourcekey: str = None):
                 elif mime.startswith(SKIPPED_MIME_PREFIXES) or mime in SKIPPED_MIMES:
                     notices.append(f"Skipped unsupported media/archive '{name}'.")
                 else:
-                    file_entries.append((_item_to_target_url(item_id, mime), name))
+                    file_entries.append({"url": _item_to_target_url(item_id, mime), "name": name})
         except Exception:
             pass
 
@@ -464,14 +476,14 @@ def _scrape_folder_items(folder_id: str, resourcekey: str = None):
                     if kind == "folder":
                         subfolder_ids.append(found_id)
                     else:
-                        file_entries.append((_item_to_target_url(found_id, kind), None))
+                        file_entries.append({"url": _item_to_target_url(found_id, kind), "name": f"File_{found_id[:6]}"})
         except requests.RequestException as exc:
             notices.append(f"Could not read folder listing for {folder_id}: {exc}")
 
     return file_entries, subfolder_ids, notices
 
 
-def fetch_drive_folder(folder_url: str, gemini_key: str = "", ocr_key: str = ""):
+def discover_folder_items(folder_url: str):
     meta = parse_google_drive_url(folder_url)
     if not meta or meta.get("kind") != "folder":
         return [], ["Invalid Google Drive folder link."]
@@ -498,23 +510,10 @@ def fetch_drive_folder(folder_url: str, gemini_key: str = "", ocr_key: str = "")
         return [], warnings
 
     if len(all_entries) > MAX_FOLDER_FILES:
-        warnings.append(f"Folder had {len(all_entries)} files; processed the first {MAX_FOLDER_FILES} files.")
+        warnings.append(f"Folder had {len(all_entries)} files; queued the first {MAX_FOLDER_FILES} files.")
         all_entries = all_entries[:MAX_FOLDER_FILES]
 
-    docs = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        future_map = {
-            pool.submit(fetch_remote_file, url, forced_name=name, gemini_key=gemini_key, ocr_key=ocr_key): (url, name)
-            for url, name in all_entries
-        }
-        for future in as_completed(future_map):
-            doc, err_list = future.result()
-            if err_list:
-                warnings.extend(err_list)
-            if doc:
-                docs.append(doc)
-
-    return docs, warnings
+    return all_entries, warnings
 
 
 def fetch_remote_file(url: str, forced_name: str = None, gemini_key: str = "", ocr_key: str = ""):
@@ -579,13 +578,13 @@ def fetch_remote_file(url: str, forced_name: str = None, gemini_key: str = "", o
     return {
         "name": filename,
         "source": url,
-        "text": text,
+        "text": text[:50000],
         "ocr_method": ocr_method,
     }, notices
 
 
 # ---------------------------------------------------------------------------
-# Built-in NLP Question Extraction & Probability Forecasting Engine
+# NLP Question Extraction & Probability Forecasting Engine
 # ---------------------------------------------------------------------------
 
 def clean_line(text: str) -> str:
@@ -889,22 +888,13 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
         f"MATERIALS:\n{corpus}"
     )
 
-    headers = {
-        "x-goog-api-key": api_key.strip(),
-        "Content-Type": "application/json",
-    }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
     }
 
-    resp = requests.post(GEMINI_ENDPOINT, headers=headers, json=payload, timeout=35)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:200]}")
-
-    data = resp.json()
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+    raw_text, model_used = _post_gemini(payload, api_key, timeout=35)
+    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE).strip()
     parsed = json.loads(raw_text)
 
     if parsed.get("topics") and parsed.get("predicted_questions"):
@@ -935,13 +925,13 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
         nlp_result["summary"]["topics_identified"] = len(nlp_result["topics"])
         nlp_result["summary"]["top_topic"] = nlp_result["topics"][0]["topic"]
         nlp_result["summary"]["top_probability"] = nlp_result["topics"][0]["probability"]
-        nlp_result["engine"] = "Gemini 3.8 Flash + OCR"
+        nlp_result["engine"] = f"{model_used} + OCR"
 
     return nlp_result
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Routes (Step-by-Step Pipeline Prevents Vercel Timeouts)
 # ---------------------------------------------------------------------------
 
 @app.route("/")
@@ -949,57 +939,79 @@ def index():
     return render_template("index.html")
 
 
-@app.route("/api/analyze", methods=["POST"])
-def api_analyze():
+@app.route("/api/discover", methods=["POST"])
+def api_discover():
+    """Step 1: Expand Google Drive folders into individual file targets quickly."""
     drive_links_raw = request.form.get("drive_links", "")
-    pasted_text = request.form.get("pasted_text", "").strip()
-    gemini_key = (request.form.get("gemini_key", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
-    ocr_key = (request.form.get("ocr_key", "") or os.environ.get("OCR_SPACE_API_KEY", "")).strip()
-    uploaded_files = request.files.getlist("files")
-
-    documents = []
-    warnings = []
-
-    # 1. Fetch Google Drive Folders, Files, or Direct URLs (with automatic OCR for scanned PDFs)
     links = [ln.strip() for ln in drive_links_raw.splitlines() if ln.strip()]
+
+    items = []
+    warnings = []
     for url in links:
         if extract_folder_id(url):
-            folder_docs, folder_warnings = fetch_drive_folder(url, gemini_key=gemini_key, ocr_key=ocr_key)
-            documents.extend(folder_docs)
+            folder_items, folder_warnings = discover_folder_items(url)
+            items.extend(folder_items)
             warnings.extend(folder_warnings)
         else:
-            doc, err_list = fetch_remote_file(url, gemini_key=gemini_key, ocr_key=ocr_key)
-            if err_list:
-                warnings.extend(err_list)
-            if doc:
-                documents.append(doc)
+            meta = parse_google_drive_url(url)
+            if not meta:
+                continue
+            if "error" in meta:
+                warnings.append(meta["error"])
+            else:
+                items.append({"url": url, "name": meta["label"]})
 
-    # 2. Parse local uploaded files (also with automatic OCR)
-    for f in uploaded_files:
-        if not f or not f.filename:
-            continue
-        raw_bytes = f.read()
+    return jsonify({"items": items[:MAX_FOLDER_FILES], "warnings": warnings})
+
+
+@app.route("/api/extract-one", methods=["POST"])
+def api_extract_one():
+    """Step 2: Fetch and OCR a single remote URL or uploaded file."""
+    gemini_key = (request.form.get("gemini_key", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
+    ocr_key = (request.form.get("ocr_key", "") or os.environ.get("OCR_SPACE_API_KEY", "")).strip()
+    url = request.form.get("url", "").strip()
+    forced_name = request.form.get("name", "").strip() or None
+    uploaded = request.files.get("file")
+
+    if uploaded and uploaded.filename:
+        raw_bytes = uploaded.read()
         text, ocr_method, ocr_notice = extract_text_and_ocr(
-            raw_bytes, f.filename, f.content_type or "", gemini_key=gemini_key, ocr_key=ocr_key
+            raw_bytes, uploaded.filename, uploaded.content_type or "", gemini_key=gemini_key, ocr_key=ocr_key
         )
-        if ocr_notice:
-            warnings.append(ocr_notice)
-        if text and len(text.strip()) >= 30:
-            documents.append({"name": f.filename, "source": "Uploaded File", "text": text, "ocr_method": ocr_method})
-        else:
-            warnings.append(f"Could not extract readable text from '{f.filename}'.")
+        warnings = [ocr_notice] if ocr_notice else []
+        if not text or len(text.strip()) < 30:
+            if not warnings:
+                warnings.append(f"No readable text found in '{uploaded.filename}'.")
+            return jsonify({"document": None, "warnings": warnings})
+        return jsonify({
+            "document": {
+                "name": uploaded.filename,
+                "source": "Uploaded File",
+                "text": text[:50000],
+                "ocr_method": ocr_method,
+            },
+            "warnings": warnings,
+        })
 
-    # 3. Optional pasted text
-    if pasted_text and len(pasted_text) >= 30:
-        documents.append({"name": "Pasted Notes / Questions", "source": "Manual Input", "text": pasted_text, "ocr_method": None})
+    if url:
+        doc, warnings = fetch_remote_file(url, forced_name=forced_name, gemini_key=gemini_key, ocr_key=ocr_key)
+        return jsonify({"document": doc, "warnings": warnings})
+
+    return jsonify({"document": None, "warnings": ["No file or URL supplied."]}), 400
+
+
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+    """Step 3: Run NLP + optional Gemini prediction across all extracted documents."""
+    data = request.get_json(silent=True) or {}
+    documents = data.get("documents") or []
+    gemini_key = (data.get("gemini_key", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
 
     if not documents:
-        return jsonify({
-            "error": "No readable documents were loaded. Make sure your Google Drive folder/file is set to 'Anyone with the link'.",
-            "warnings": warnings,
-        }), 400
+        return jsonify({"error": "No readable documents were loaded."}), 400
 
     result = analyze_with_nlp(documents)
+    warnings = []
 
     if gemini_key:
         try:
@@ -1037,3 +1049,21 @@ def api_demo():
             """,
         },
         {
+            "name": "Past_Paper_2025.txt",
+            "source": "Demo Drive Link 3",
+            "ocr_method": None,
+            "text": """
+            Q1. Analyze how DNS resolution works and explain HTTP/2 multiplexing advantages. [10 marks]
+            Q2. Explain deadlock detection and concurrency control using two-phase locking in database systems. [15 marks]
+            Q3. Calculate subnet masks and CIDR IP addressing blocks for an enterprise network. [15 marks]
+            Q4. Discuss public-key cryptography digital signatures and TLS handshake security. [15 marks]
+            """,
+        },
+    ]
+    result = analyze_with_nlp(demo_docs)
+    result["warnings"] = []
+    return jsonify(result)
+
+
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=5000)
