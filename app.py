@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -9,12 +10,13 @@ from urllib.parse import parse_qs, urlparse
 import requests
 from docx import Document
 from flask import Flask, jsonify, render_template, request
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB max upload
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
-MAX_FOLDER_FILES = 15  # Keeps serverless execution fast & within Vercel timeout
+MAX_FOLDER_FILES = 12      # Keeps folder + OCR processing within Vercel limits
+MAX_OCR_SPACE_CHUNKS = 4   # Up to 12 pages per PDF via free OCR.space batching
 
 STOPWORDS = {
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -46,7 +48,7 @@ COMMAND_VERBS = (
     "classify", "implement", "compute", "solve", "demonstrate", "assess"
 )
 
-SKIPPED_MIME_PREFIXES = ("image/", "video/", "audio/")
+SKIPPED_MIME_PREFIXES = ("video/", "audio/")
 SKIPPED_MIMES = {
     "application/zip",
     "application/x-zip-compressed",
@@ -54,6 +56,233 @@ SKIPPED_MIMES = {
     "application/x-7z-compressed",
     "application/vnd.google-apps.form",
 }
+OCR_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+# ---------------------------------------------------------------------------
+# OCR Helpers (Gemini PDF/Image OCR + OCR.space Free Chunked Fallback)
+# ---------------------------------------------------------------------------
+
+def _split_pdf_for_limit(pdf_bytes: bytes, max_pages_per_chunk: int, max_bytes_per_chunk: int):
+    """Split a PDF into smaller PDF byte chunks using pypdf."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    chunks = []
+    writer = PdfWriter()
+    pages_in_chunk = 0
+
+    for page in reader.pages:
+        writer.add_page(page)
+        pages_in_chunk += 1
+
+        buf = io.BytesIO()
+        writer.write(buf)
+        size = buf.tell()
+
+        if pages_in_chunk >= max_pages_per_chunk or size >= max_bytes_per_chunk:
+            if size > max_bytes_per_chunk and pages_in_chunk > 1:
+                # Step back 1 page so chunk stays under byte limit
+                prev_writer = PdfWriter()
+                for idx in range(len(writer.pages) - 1):
+                    prev_writer.add_page(writer.pages[idx])
+                prev_buf = io.BytesIO()
+                prev_writer.write(prev_buf)
+                chunks.append(prev_buf.getvalue())
+
+                writer = PdfWriter()
+                writer.add_page(page)
+                pages_in_chunk = 1
+            else:
+                chunks.append(buf.getvalue())
+                writer = PdfWriter()
+                pages_in_chunk = 0
+
+    if pages_in_chunk > 0:
+        buf = io.BytesIO()
+        writer.write(buf)
+        chunks.append(buf.getvalue())
+
+    return chunks
+
+
+def ocr_with_gemini(file_bytes: bytes, mime_type: str, gemini_key: str) -> str:
+    """Use Gemini 3.8 Flash multimodal API to perform accurate OCR on PDFs or images."""
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={gemini_key.strip()}"
+
+    if mime_type == "application/pdf" and len(file_bytes) > 14 * 1024 * 1024:
+        chunks = _split_pdf_for_limit(file_bytes, max_pages_per_chunk=12, max_bytes_per_chunk=14 * 1024 * 1024)
+    else:
+        chunks = [file_bytes]
+
+    extracted_parts = []
+    for chunk in chunks:
+        payload = {
+            "contents": [{
+                "parts": [
+                    {
+                        "inline_data": {
+                            "mime_type": mime_type,
+                            "data": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    },
+                    {
+                        "text": (
+                            "Perform exact OCR on every page of this exam/study document. "
+                            "Transcribe all headings, question numbers, sub-questions, marks, formulas, and text verbatim. "
+                            "Return plain text only."
+                        )
+                    },
+                ]
+            }],
+            "generationConfig": {"temperature": 0.1},
+        }
+        resp = requests.post(endpoint, json=payload, timeout=45)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini OCR HTTP {resp.status_code}: {resp.text[:180]}")
+        data = resp.json()
+        txt = data["candidates"][0]["content"]["parts"][0]["text"]
+        if txt:
+            extracted_parts.append(txt.strip())
+
+    return "\n".join(extracted_parts)
+
+
+def _call_ocr_space(file_bytes: bytes, filename: str, filetype: str, mime: str, api_key: str) -> str:
+    resp = requests.post(
+        "https://api.ocr.space/parse/image",
+        headers={"apikey": api_key},
+        files={"file": (filename, file_bytes, mime)},
+        data={
+            "OCREngine": "2",
+            "scale": "true",
+            "isTable": "true",
+            "detectOrientation": "true",
+            "filetype": filetype,
+        },
+        timeout=35,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"OCR.space HTTP {resp.status_code}")
+
+    res_json = resp.json()
+    if res_json.get("IsErroredOnProcessing"):
+        err = res_json.get("ErrorMessage") or res_json.get("ErrorDetails") or "Processing error"
+        if isinstance(err, list):
+            err = "; ".join(str(x) for x in err)
+        raise RuntimeError(str(err))
+
+    parsed = res_json.get("ParsedResults") or []
+    return "\n".join(item.get("ParsedText", "").strip() for item in parsed if item.get("ParsedText"))
+
+
+def ocr_pdf_with_ocr_space(pdf_bytes: bytes, filename: str, ocr_key: str) -> tuple[str, str | None]:
+    """Split PDF into <950KB / 3-page batches and run OCR.space Engine 2."""
+    key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
+    chunks = _split_pdf_for_limit(pdf_bytes, max_pages_per_chunk=3, max_bytes_per_chunk=920 * 1024)
+
+    notice = None
+    if len(chunks) > MAX_OCR_SPACE_CHUNKS:
+        notice = f"'{filename}' is large; free OCR.space scanned the first {MAX_OCR_SPACE_CHUNKS * 3} pages (add a Gemini API key for full unlimited-page OCR)."
+        chunks = chunks[:MAX_OCR_SPACE_CHUNKS]
+
+    texts = []
+    for idx, chunk in enumerate(chunks):
+        if len(chunk) > 1000 * 1024:
+            # If even 1 PDF page > 1MB, try extracting its embedded image directly
+            try:
+                page_reader = PdfReader(io.BytesIO(chunk))
+                imgs = page_reader.pages[0].images
+                if imgs and len(imgs[0].data) < 1000 * 1024:
+                    img_name = imgs[0].name or f"page_{idx + 1}.jpg"
+                    ext = img_name.rsplit(".", 1)[-1].upper() if "." in img_name else "JPG"
+                    if ext not in ("JPG", "JPEG", "PNG", "GIF", "TIF", "BMP"):
+                        ext = "JPG"
+                    t = _call_ocr_space(imgs[0].data, img_name, ext, f"image/{ext.lower()}", key)
+                    if t:
+                        texts.append(t)
+                    continue
+            except Exception:
+                pass
+            notice = f"A scanned page in '{filename}' exceeded OCR.space's 1MB free limit. Add a free Gemini API key to OCR large scans."
+            continue
+
+        t = _call_ocr_space(chunk, f"{filename}_part{idx + 1}.pdf", "PDF", "application/pdf", key)
+        if t:
+            texts.append(t)
+
+    return "\n".join(texts), notice
+
+
+def extract_text_and_ocr(data: bytes, filename: str = "", content_type: str = "", gemini_key: str = "", ocr_key: str = ""):
+    """Extract text from PDF/DOCX/TXT/Images, automatically running OCR on scanned PDFs and images."""
+    lower_name = filename.lower()
+
+    # 1. Image files inside folders (JPG, PNG, WEBP) -> Direct OCR
+    if lower_name.endswith(OCR_IMAGE_EXTS) or content_type.startswith("image/"):
+        mime = content_type if content_type.startswith("image/") else (
+            "image/png" if lower_name.endswith(".png") else "image/jpeg"
+        )
+        ext = "PNG" if "png" in mime else "JPG"
+        if gemini_key:
+            text = ocr_with_gemini(data, mime, gemini_key)
+            return text, "Gemini Image OCR", None
+        key = (ocr_key or os.environ.get("OCR_SPACE_API_KEY") or "helloworld").strip()
+        if len(data) > 1000 * 1024:
+            return "", None, f"Image '{filename}' is over 1MB for free OCR.space. Add a Gemini API key to OCR large images."
+        text = _call_ocr_space(data, filename, ext, mime, key)
+        return text, "OCR.space Image OCR", None
+
+    # 2. PDF files -> Try native text first, automatically fall back to OCR for scanned pages
+    if data.startswith(b"%PDF") or lower_name.endswith(".pdf") or "pdf" in content_type:
+        reader = PdfReader(io.BytesIO(data))
+        num_pages = max(len(reader.pages), 1)
+        page_texts = [(page.extract_text() or "").strip() for page in reader.pages]
+        native_text = "\n".join(t for t in page_texts if t)
+
+        scanned_pages = sum(1 for t in page_texts if len(t) < 40)
+        needs_ocr = (len(native_text) < 80) or (scanned_pages / num_pages > 0.5 and len(native_text) < 350)
+
+        if not needs_ocr:
+            return native_text, None, None
+
+        # Run OCR on scanned PDF
+        if gemini_key:
+            try:
+                ocr_text = ocr_with_gemini(data, "application/pdf", gemini_key)
+                combined = ocr_text if len(ocr_text) >= len(native_text) else f"{native_text}\n{ocr_text}"
+                return combined, "Gemini PDF OCR", None
+            except Exception as exc:
+                # Fall back to OCR.space if Gemini OCR errored
+                ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
+                warn = f"Gemini OCR fallback for '{filename}' ({exc})."
+                return (ocr_text or native_text), "OCR.space PDF OCR", (notice or warn)
+
+        try:
+            ocr_text, notice = ocr_pdf_with_ocr_space(data, filename, ocr_key)
+            combined = ocr_text if len(ocr_text) >= len(native_text) else f"{native_text}\n{ocr_text}"
+            return combined, "OCR.space PDF OCR", notice
+        except Exception as exc:
+            return native_text, None, (
+                f"OCR failed for scanned PDF '{filename}' ({exc}). Tip: Add a free Gemini API key or OCR.space API key in Optional Settings."
+            )
+
+    # 3. DOCX files
+    if data.startswith(b"PK\x03\x04") or lower_name.endswith(".docx") or "wordprocessingml" in content_type:
+        doc = Document(io.BytesIO(data))
+        parts = [p.text for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                if row_text:
+                    parts.append(row_text)
+        return "\n".join(parts), None, None
+
+    # 4. Plain text / CSV
+    for encoding in ("utf-8", "latin-1", "cp1252"):
+        try:
+            return data.decode(encoding), None, None
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="ignore"), None, None
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +290,6 @@ SKIPPED_MIMES = {
 # ---------------------------------------------------------------------------
 
 def extract_folder_id(url: str):
-    """Extract Google Drive folder ID from desktop or mobile folder URLs."""
     m = re.search(r"drive\.google\.com/drive/(?:mobile/|u/\d+/)*folders/([a-zA-Z0-9_-]+)", url)
     if m:
         return m.group(1)
@@ -72,24 +300,20 @@ def extract_folder_id(url: str):
 
 
 def parse_google_drive_url(url: str):
-    """Identify Google Drive/Docs/Slides/Folder ID and return metadata."""
     url = url.strip()
     if not url:
         return None
 
-    # Google Drive Folder
     folder_id = extract_folder_id(url)
     if folder_id:
         qs = parse_qs(urlparse(url).query)
-        rk = qs.get("resourcekey", [None])[0]
         return {
             "id": folder_id,
             "kind": "folder",
-            "resourcekey": rk,
+            "resourcekey": qs.get("resourcekey", [None])[0],
             "label": f"DriveFolder_{folder_id[:6]}",
         }
 
-    # Google Docs
     doc_match = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", url)
     if doc_match:
         file_id = doc_match.group(1)
@@ -100,7 +324,6 @@ def parse_google_drive_url(url: str):
             "label": f"GoogleDoc_{file_id[:6]}.txt",
         }
 
-    # Google Slides
     slide_match = re.search(r"docs\.google\.com/presentation/d/([a-zA-Z0-9_-]+)", url)
     if slide_match:
         file_id = slide_match.group(1)
@@ -111,7 +334,6 @@ def parse_google_drive_url(url: str):
             "label": f"GoogleSlides_{file_id[:6]}.pdf",
         }
 
-    # Google Sheets
     sheet_match = re.search(r"docs\.google\.com/spreadsheets/d/([a-zA-Z0-9_-]+)", url)
     if sheet_match:
         file_id = sheet_match.group(1)
@@ -122,7 +344,6 @@ def parse_google_drive_url(url: str):
             "label": f"GoogleSheet_{file_id[:6]}.csv",
         }
 
-    # Standard Google Drive File URLs
     patterns = [
         r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)",
         r"drive\.google\.com/open\?id=([a-zA-Z0-9_-]+)",
@@ -140,22 +361,15 @@ def parse_google_drive_url(url: str):
                 "label": f"DriveFile_{file_id[:6]}",
             }
 
-    # Direct public file URL fallback
     parsed = urlparse(url)
     if parsed.scheme in ("http", "https"):
         name = os.path.basename(parsed.path) or "RemoteFile"
-        return {
-            "id": None,
-            "kind": "direct",
-            "download_url": url,
-            "label": name,
-        }
+        return {"id": None, "kind": "direct", "download_url": url, "label": name}
 
     return {"error": f"Invalid URL format: {url}"}
 
 
 def _item_to_target_url(item_id: str, mime_type: str = "") -> str:
-    """Convert a Drive item ID + MIME type into an analyzable Google URL."""
     if mime_type == "application/vnd.google-apps.folder":
         return f"https://drive.google.com/drive/folders/{item_id}"
     if mime_type == "application/vnd.google-apps.document":
@@ -168,11 +382,10 @@ def _item_to_target_url(item_id: str, mime_type: str = "") -> str:
 
 
 def _scrape_folder_items(folder_id: str, resourcekey: str = None):
-    """Discover file URLs and subfolder IDs inside a public Google Drive folder."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     params = {"resourcekey": resourcekey} if resourcekey else {}
-
     folder_url = f"https://drive.google.com/drive/folders/{folder_id}"
+
     try:
         resp = requests.get(folder_url, params=params, headers=headers, timeout=20, allow_redirects=True)
     except requests.RequestException as exc:
@@ -180,20 +393,18 @@ def _scrape_folder_items(folder_id: str, resourcekey: str = None):
 
     if "accounts.google.com" in resp.url or "ServiceLogin" in resp.text[:3000]:
         return [], [], [
-            f"Folder is private ({folder_url}). Open Google Drive → Share folder → set General Access to 'Anyone with the link'."
+            f"Folder is private ({folder_url}). Set folder General Access to 'Anyone with the link'."
         ]
 
-    file_entries = []   # list of (url, optional_name)
+    file_entries = []
     subfolder_ids = []
     notices = []
     seen_ids = set()
 
-    # Strategy 1: Parse Google Drive's embedded _DRIVE_ivd JSON payload (contains exact names & MIME types)
     ivd_match = re.search(r"window\['_DRIVE_ivd'\]\s*=\s*'([^']+)'", resp.text)
     if ivd_match:
-        raw_ivd = ivd_match.group(1)
         try:
-            decoded = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), raw_ivd)
+            decoded = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), ivd_match.group(1))
             decoded = decoded.replace("\\'", "'")
             parsed = json.loads(decoded)
             items = parsed[0] if isinstance(parsed, list) and parsed and isinstance(parsed[0], list) else []
@@ -211,23 +422,19 @@ def _scrape_folder_items(folder_id: str, resourcekey: str = None):
                 if mime == "application/vnd.google-apps.folder":
                     subfolder_ids.append(item_id)
                 elif mime.startswith(SKIPPED_MIME_PREFIXES) or mime in SKIPPED_MIMES:
-                    notices.append(f"Skipped unsupported media/archive '{name}' ({mime}).")
+                    notices.append(f"Skipped unsupported media/archive '{name}'.")
                 else:
                     file_entries.append((_item_to_target_url(item_id, mime), name))
         except Exception:
             pass
 
-    # Strategy 2: Fallback to Google's lightweight embeddedfolderview HTML listing
     if not file_entries and not subfolder_ids:
         embed_url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
         try:
             er = requests.get(embed_url, params=params, headers=headers, timeout=20, allow_redirects=True)
             if "accounts.google.com" in er.url or "ServiceLogin" in er.text[:3000]:
-                return [], [], [
-                    f"Folder is private ({folder_url}). Set sharing to 'Anyone with the link'."
-                ]
+                return [], [], [f"Folder is private ({folder_url}). Set sharing to 'Anyone with the link'."]
 
-            # Match Drive files, Docs, Slides, Sheets, and Subfolders
             link_patterns = [
                 (r"https://drive\.google\.com/file/d/([a-zA-Z0-9_-]{15,})", "file"),
                 (r"https://docs\.google\.com/document/d/([a-zA-Z0-9_-]{15,})", "application/vnd.google-apps.document"),
@@ -250,8 +457,7 @@ def _scrape_folder_items(folder_id: str, resourcekey: str = None):
     return file_entries, subfolder_ids, notices
 
 
-def fetch_drive_folder(folder_url: str):
-    """Fetch all readable documents inside a public Google Drive folder (up to 1 subfolder level)."""
+def fetch_drive_folder(folder_url: str, gemini_key: str = "", ocr_key: str = ""):
     meta = parse_google_drive_url(folder_url)
     if not meta or meta.get("kind") != "folder":
         return [], ["Invalid Google Drive folder link."]
@@ -263,7 +469,6 @@ def fetch_drive_folder(folder_url: str):
     all_entries.extend(entries)
     warnings.extend(notices)
 
-    # Check 1 level of subfolders if needed
     for sub_id in subfolders[:5]:
         if len(all_entries) >= MAX_FOLDER_FILES:
             break
@@ -274,42 +479,38 @@ def fetch_drive_folder(folder_url: str):
     if not all_entries:
         if not warnings:
             warnings.append(
-                f"No readable documents found in folder ({folder_url}). Make sure the folder is shared as 'Anyone with the link' and contains PDF/DOCX/TXT/Google Docs files."
+                f"No readable documents found in folder ({folder_url}). Ensure it is set to 'Anyone with the link'."
             )
         return [], warnings
 
     if len(all_entries) > MAX_FOLDER_FILES:
-        warnings.append(
-            f"Folder had {len(all_entries)} files; analyzed the first {MAX_FOLDER_FILES} files for fast processing."
-        )
+        warnings.append(f"Folder had {len(all_entries)} files; processed the first {MAX_FOLDER_FILES} files.")
         all_entries = all_entries[:MAX_FOLDER_FILES]
 
-    # Download files concurrently for speed
     docs = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         future_map = {
-            pool.submit(fetch_remote_file, url, forced_name=name): (url, name)
+            pool.submit(fetch_remote_file, url, forced_name=name, gemini_key=gemini_key, ocr_key=ocr_key): (url, name)
             for url, name in all_entries
         }
         for future in as_completed(future_map):
-            doc, err = future.result()
-            if err:
-                warnings.append(err)
-            elif doc:
+            doc, err_list = future.result()
+            if err_list:
+                warnings.extend(err_list)
+            if doc:
                 docs.append(doc)
 
     return docs, warnings
 
 
-def fetch_remote_file(url: str, forced_name: str = None):
-    """Download file from Google Drive or public URL, handling confirmation tokens."""
+def fetch_remote_file(url: str, forced_name: str = None, gemini_key: str = "", ocr_key: str = ""):
     meta = parse_google_drive_url(url)
     if not meta:
-        return None, "Empty URL"
+        return None, ["Empty URL"]
     if "error" in meta:
-        return None, meta["error"]
+        return None, [meta["error"]]
     if meta.get("kind") == "folder":
-        return None, "Unexpected folder URL inside single file fetcher."
+        return None, ["Unexpected folder URL inside single file fetcher."]
 
     session = requests.Session()
     headers = {"User-Agent": "Mozilla/5.0 (compatible; ExamPulseAnalyzer/1.0)"}
@@ -317,13 +518,13 @@ def fetch_remote_file(url: str, forced_name: str = None):
     try:
         resp = session.get(meta["download_url"], headers=headers, timeout=25, allow_redirects=True)
     except requests.RequestException as exc:
-        return None, f"Network error fetching {forced_name or url}: {exc}"
+        return None, [f"Network error fetching {forced_name or url}: {exc}"]
 
     content_type = resp.headers.get("Content-Type", "").lower()
     if "text/html" in content_type and meta["kind"] == "gdrive":
         html_text = resp.text
         if "accounts.google.com" in resp.url or "Sign in" in html_text[:2000]:
-            return None, f"Access denied for {forced_name or url}. Set sharing to 'Anyone with the link can view'."
+            return None, [f"Access denied for {forced_name or url}. Set sharing to 'Anyone with the link'."]
 
         confirm_match = re.search(r'name="confirm"\s+value="([^"]+)"', html_text)
         uuid_match = re.search(r'name="uuid"\s+value="([^"]+)"', html_text)
@@ -340,53 +541,33 @@ def fetch_remote_file(url: str, forced_name: str = None):
             content_type = resp.headers.get("Content-Type", "").lower()
 
     if resp.status_code >= 400:
-        return None, f"HTTP {resp.status_code} when fetching {forced_name or url}. Ensure the file is public."
+        return None, [f"HTTP {resp.status_code} fetching {forced_name or url}."]
 
     if "text/html" in content_type and not resp.content.startswith((b"%PDF", b"PK\x03\x04")):
         if "accounts.google.com" in resp.url or "ServiceLogin" in resp.text[:3000]:
-            return None, f"File is private ({forced_name or url}). Please enable 'Anyone with the link'."
-        return None, f"Skipped '{forced_name or url}' (returned HTML instead of a readable document)."
+            return None, [f"File is private ({forced_name or url}). Enable 'Anyone with the link'."]
+        return None, [f"Skipped '{forced_name or url}' (returned HTML instead of a readable document)."]
 
     disp = resp.headers.get("Content-Disposition", "")
     filename_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)"?', disp, re.IGNORECASE)
     filename = forced_name or (filename_match.group(1).strip() if filename_match else meta["label"])
 
-    text = extract_text_from_bytes(resp.content, filename, content_type)
+    text, ocr_method, ocr_notice = extract_text_and_ocr(
+        resp.content, filename, content_type, gemini_key=gemini_key, ocr_key=ocr_key
+    )
+    notices = [ocr_notice] if ocr_notice else []
+
     if not text or len(text.strip()) < 30:
-        return None, f"Could not extract readable text from '{filename}' (it may be a scanned image PDF)."
+        if not notices:
+            notices.append(f"No readable text found in '{filename}'.")
+        return None, notices
 
-    return {"name": filename, "source": url, "text": text}, None
-
-
-def extract_text_from_bytes(data: bytes, filename: str = "", content_type: str = "") -> str:
-    """Extract plain text from PDF, DOCX, or TXT bytes using magic bytes + extension."""
-    lower_name = filename.lower()
-
-    if data.startswith(b"%PDF") or lower_name.endswith(".pdf") or "pdf" in content_type:
-        reader = PdfReader(io.BytesIO(data))
-        pages = []
-        for page in reader.pages:
-            txt = page.extract_text() or ""
-            if txt.strip():
-                pages.append(txt)
-        return "\n".join(pages)
-
-    if data.startswith(b"PK\x03\x04") or lower_name.endswith(".docx") or "wordprocessingml" in content_type:
-        doc = Document(io.BytesIO(data))
-        parts = [p.text for p in doc.paragraphs if p.text.strip()]
-        for table in doc.tables:
-            for row in table.rows:
-                row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
-                if row_text:
-                    parts.append(row_text)
-        return "\n".join(parts)
-
-    for encoding in ("utf-8", "latin-1", "cp1252"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="ignore")
+    return {
+        "name": filename,
+        "source": url,
+        "text": text,
+        "ocr_method": ocr_method,
+    }, notices
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +579,6 @@ def clean_line(text: str) -> str:
 
 
 def extract_questions_from_text(text: str):
-    """Extract candidate exam questions from raw document text."""
     lines = [clean_line(ln) for ln in text.splitlines() if clean_line(ln)]
     merged_chunks = []
     current = ""
@@ -469,7 +649,6 @@ def extract_questions_from_text(text: str):
 
 
 def extract_keywords_and_topics(documents):
-    """Extract meaningful domain topics across all analyzed documents."""
     doc_token_counts = []
     global_unigrams = Counter()
     global_bigrams = Counter()
@@ -536,8 +715,8 @@ def classify_question_type(q_text: str) -> str:
 
 
 def analyze_with_nlp(documents):
-    """Run statistical NLP question estimation and generate chart-ready metrics."""
     num_docs = len(documents)
+    ocr_count = sum(1 for d in documents if d.get("ocr_method"))
     all_questions = []
 
     for idx, doc in enumerate(documents):
@@ -554,6 +733,7 @@ def analyze_with_nlp(documents):
         return {
             "summary": {
                 "documents_analyzed": num_docs,
+                "ocr_documents": ocr_count,
                 "questions_extracted": len(all_questions),
                 "topics_identified": 0,
                 "top_topic": "N/A",
@@ -562,7 +742,7 @@ def analyze_with_nlp(documents):
             "topics": [],
             "predicted_questions": [],
             "trend_series": {"labels": [d["name"] for d in documents], "datasets": []},
-            "engine": "Built-in NLP Trend Analyzer",
+            "engine": "Built-in NLP + Auto-OCR",
         }
 
     max_raw_score = max(info["score"] for _, info in selected_topics) or 1.0
@@ -659,6 +839,7 @@ def analyze_with_nlp(documents):
     return {
         "summary": {
             "documents_analyzed": num_docs,
+            "ocr_documents": ocr_count,
             "questions_extracted": len(all_questions),
             "topics_identified": len(topic_results),
             "top_topic": topic_results[0]["topic"],
@@ -670,12 +851,11 @@ def analyze_with_nlp(documents):
             "labels": [d["name"][:24] for d in documents],
             "datasets": trend_datasets,
         },
-        "engine": "Built-in NLP Trend Analyzer",
+        "engine": "Built-in NLP + Auto-OCR",
     }
 
 
 def enhance_with_gemini(documents, nlp_result, api_key: str):
-    """Optionally refine predicted questions & topic probabilities using Gemini 3.8 Flash."""
     combined_snippets = [
         f"=== DOCUMENT: {doc['name']} ===\n{doc['text'][:6000]}"
         for doc in documents
@@ -737,7 +917,7 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
         nlp_result["summary"]["topics_identified"] = len(nlp_result["topics"])
         nlp_result["summary"]["top_topic"] = nlp_result["topics"][0]["topic"]
         nlp_result["summary"]["top_probability"] = nlp_result["topics"][0]["probability"]
-        nlp_result["engine"] = "Gemini 3.8 Flash + Trend Engine"
+        nlp_result["engine"] = "Gemini 3.8 Flash + OCR"
 
     return nlp_result
 
@@ -755,44 +935,49 @@ def index():
 def api_analyze():
     drive_links_raw = request.form.get("drive_links", "")
     pasted_text = request.form.get("pasted_text", "").strip()
-    gemini_key = request.form.get("gemini_key", "").strip()
+    gemini_key = (request.form.get("gemini_key", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
+    ocr_key = (request.form.get("ocr_key", "") or os.environ.get("OCR_SPACE_API_KEY", "")).strip()
     uploaded_files = request.files.getlist("files")
 
     documents = []
     warnings = []
 
-    # 1. Fetch Google Drive Folders, Files, or Direct URLs
+    # 1. Fetch Google Drive Folders, Files, or Direct URLs (with automatic OCR for scanned PDFs)
     links = [ln.strip() for ln in drive_links_raw.splitlines() if ln.strip()]
     for url in links:
         if extract_folder_id(url):
-            folder_docs, folder_warnings = fetch_drive_folder(url)
+            folder_docs, folder_warnings = fetch_drive_folder(url, gemini_key=gemini_key, ocr_key=ocr_key)
             documents.extend(folder_docs)
             warnings.extend(folder_warnings)
         else:
-            doc, err = fetch_remote_file(url)
-            if err:
-                warnings.append(err)
-            elif doc:
+            doc, err_list = fetch_remote_file(url, gemini_key=gemini_key, ocr_key=ocr_key)
+            if err_list:
+                warnings.extend(err_list)
+            if doc:
                 documents.append(doc)
 
-    # 2. Parse local uploaded files
+    # 2. Parse local uploaded files (also with automatic OCR)
     for f in uploaded_files:
         if not f or not f.filename:
             continue
         raw_bytes = f.read()
-        text = extract_text_from_bytes(raw_bytes, f.filename, f.content_type or "")
+        text, ocr_method, ocr_notice = extract_text_and_ocr(
+            raw_bytes, f.filename, f.content_type or "", gemini_key=gemini_key, ocr_key=ocr_key
+        )
+        if ocr_notice:
+            warnings.append(ocr_notice)
         if text and len(text.strip()) >= 30:
-            documents.append({"name": f.filename, "source": "Uploaded File", "text": text})
+            documents.append({"name": f.filename, "source": "Uploaded File", "text": text, "ocr_method": ocr_method})
         else:
-            warnings.append(f"Could not extract text from uploaded file '{f.filename}'.")
+            warnings.append(f"Could not extract readable text from '{f.filename}'.")
 
     # 3. Optional pasted text
     if pasted_text and len(pasted_text) >= 30:
-        documents.append({"name": "Pasted Notes / Questions", "source": "Manual Input", "text": pasted_text})
+        documents.append({"name": "Pasted Notes / Questions", "source": "Manual Input", "text": pasted_text, "ocr_method": None})
 
     if not documents:
         return jsonify({
-            "error": "No readable documents were loaded. Check your Google Drive sharing ('Anyone with the link') or upload a PDF/DOCX/TXT file.",
+            "error": "No readable documents were loaded. Make sure your Google Drive folder/file is set to 'Anyone with the link'.",
             "warnings": warnings,
         }), 400
 
@@ -802,7 +987,7 @@ def api_analyze():
         try:
             result = enhance_with_gemini(documents, result, gemini_key)
         except Exception as exc:
-            warnings.append(f"Gemini AI enhancement skipped ({exc}). Showing built-in NLP prediction instead.")
+            warnings.append(f"Gemini AI question refinement skipped ({exc}). Showing NLP prediction instead.")
 
     result["warnings"] = warnings
     return jsonify(result)
@@ -810,11 +995,11 @@ def api_analyze():
 
 @app.route("/api/demo", methods=["GET"])
 def api_demo():
-    """Return analysis of realistic sample past-year papers."""
     demo_docs = [
         {
             "name": "Past_Paper_2023.txt",
             "source": "Demo Drive Link 1",
+            "ocr_method": None,
             "text": """
             Q1. Explain the OSI 7-layer network model and compare TCP vs UDP transport protocols. [15 marks]
             Q2. Calculate the shortest path using Dijkstra's routing algorithm for the given weighted graph. [15 marks]
@@ -825,6 +1010,7 @@ def api_demo():
         {
             "name": "Past_Paper_2024.txt",
             "source": "Demo Drive Link 2",
+            "ocr_method": None,
             "text": """
             Q1. Describe TCP congestion control mechanisms including slow start and congestion avoidance. [15 marks]
             Q2. Explain ACID properties in database transactions and discuss deadlock prevention. [15 marks]
@@ -835,6 +1021,7 @@ def api_demo():
         {
             "name": "Past_Paper_2025.txt",
             "source": "Demo Drive Link 3",
+            "ocr_method": None,
             "text": """
             Q1. Analyze how DNS resolution works and explain HTTP/2 multiplexing advantages. [10 marks]
             Q2. Explain deadlock detection and concurrency control using two-phase locking in database systems. [15 marks]
