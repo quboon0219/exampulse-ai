@@ -1,10 +1,9 @@
-import csv
 import io
 import json
-import math
 import os
 import re
-from collections import Counter, defaultdict
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -14,6 +13,8 @@ from pypdf import PdfReader
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB max upload
+
+MAX_FOLDER_FILES = 15  # Keeps serverless execution fast & within Vercel timeout
 
 STOPWORDS = {
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -45,16 +46,48 @@ COMMAND_VERBS = (
     "classify", "implement", "compute", "solve", "demonstrate", "assess"
 )
 
+SKIPPED_MIME_PREFIXES = ("image/", "video/", "audio/")
+SKIPPED_MIMES = {
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-rar-compressed",
+    "application/x-7z-compressed",
+    "application/vnd.google-apps.form",
+}
+
 
 # ---------------------------------------------------------------------------
-# Google Drive & Document Fetching Helpers
+# Google Drive File & Folder Fetching Helpers
 # ---------------------------------------------------------------------------
+
+def extract_folder_id(url: str):
+    """Extract Google Drive folder ID from desktop or mobile folder URLs."""
+    m = re.search(r"drive\.google\.com/drive/(?:mobile/|u/\d+/)*folders/([a-zA-Z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"drive\.google\.com/embeddedfolderview\?.*id=([a-zA-Z0-9_-]+)", url)
+    if m2:
+        return m2.group(1)
+    return None
+
 
 def parse_google_drive_url(url: str):
-    """Identify Google Drive/Docs/Slides ID and return download URL + type."""
+    """Identify Google Drive/Docs/Slides/Folder ID and return metadata."""
     url = url.strip()
     if not url:
         return None
+
+    # Google Drive Folder
+    folder_id = extract_folder_id(url)
+    if folder_id:
+        qs = parse_qs(urlparse(url).query)
+        rk = qs.get("resourcekey", [None])[0]
+        return {
+            "id": folder_id,
+            "kind": "folder",
+            "resourcekey": rk,
+            "label": f"DriveFolder_{folder_id[:6]}",
+        }
 
     # Google Docs
     doc_match = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", url)
@@ -89,10 +122,6 @@ def parse_google_drive_url(url: str):
             "label": f"GoogleSheet_{file_id[:6]}.csv",
         }
 
-    # Folder detection (inform user clearly)
-    if "drive.google.com/drive/folders/" in url:
-        return {"error": "Folder links cannot be fetched without OAuth. Please share individual file links (one per line)."}
-
     # Standard Google Drive File URLs
     patterns = [
         r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)",
@@ -111,7 +140,7 @@ def parse_google_drive_url(url: str):
                 "label": f"DriveFile_{file_id[:6]}",
             }
 
-    # Direct public file URL fallback (e.g., direct .pdf / .txt URL)
+    # Direct public file URL fallback
     parsed = urlparse(url)
     if parsed.scheme in ("http", "https"):
         name = os.path.basename(parsed.path) or "RemoteFile"
@@ -125,13 +154,162 @@ def parse_google_drive_url(url: str):
     return {"error": f"Invalid URL format: {url}"}
 
 
-def fetch_remote_file(url: str):
+def _item_to_target_url(item_id: str, mime_type: str = "") -> str:
+    """Convert a Drive item ID + MIME type into an analyzable Google URL."""
+    if mime_type == "application/vnd.google-apps.folder":
+        return f"https://drive.google.com/drive/folders/{item_id}"
+    if mime_type == "application/vnd.google-apps.document":
+        return f"https://docs.google.com/document/d/{item_id}/export?format=txt"
+    if mime_type == "application/vnd.google-apps.presentation":
+        return f"https://docs.google.com/presentation/d/{item_id}/export/pdf"
+    if mime_type == "application/vnd.google-apps.spreadsheet":
+        return f"https://docs.google.com/spreadsheets/d/{item_id}/export?format=csv"
+    return f"https://drive.google.com/file/d/{item_id}/view"
+
+
+def _scrape_folder_items(folder_id: str, resourcekey: str = None):
+    """Discover file URLs and subfolder IDs inside a public Google Drive folder."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    params = {"resourcekey": resourcekey} if resourcekey else {}
+
+    folder_url = f"https://drive.google.com/drive/folders/{folder_id}"
+    try:
+        resp = requests.get(folder_url, params=params, headers=headers, timeout=20, allow_redirects=True)
+    except requests.RequestException as exc:
+        return [], [], [f"Network error accessing folder {folder_id}: {exc}"]
+
+    if "accounts.google.com" in resp.url or "ServiceLogin" in resp.text[:3000]:
+        return [], [], [
+            f"Folder is private ({folder_url}). Open Google Drive → Share folder → set General Access to 'Anyone with the link'."
+        ]
+
+    file_entries = []   # list of (url, optional_name)
+    subfolder_ids = []
+    notices = []
+    seen_ids = set()
+
+    # Strategy 1: Parse Google Drive's embedded _DRIVE_ivd JSON payload (contains exact names & MIME types)
+    ivd_match = re.search(r"window\['_DRIVE_ivd'\]\s*=\s*'([^']+)'", resp.text)
+    if ivd_match:
+        raw_ivd = ivd_match.group(1)
+        try:
+            decoded = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), raw_ivd)
+            decoded = decoded.replace("\\'", "'")
+            parsed = json.loads(decoded)
+            items = parsed[0] if isinstance(parsed, list) and parsed and isinstance(parsed[0], list) else []
+
+            for entry in items:
+                if not isinstance(entry, list) or len(entry) < 4:
+                    continue
+                item_id = entry[0]
+                name = str(entry[2] or "")
+                mime = str(entry[3] or "")
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+
+                if mime == "application/vnd.google-apps.folder":
+                    subfolder_ids.append(item_id)
+                elif mime.startswith(SKIPPED_MIME_PREFIXES) or mime in SKIPPED_MIMES:
+                    notices.append(f"Skipped unsupported media/archive '{name}' ({mime}).")
+                else:
+                    file_entries.append((_item_to_target_url(item_id, mime), name))
+        except Exception:
+            pass
+
+    # Strategy 2: Fallback to Google's lightweight embeddedfolderview HTML listing
+    if not file_entries and not subfolder_ids:
+        embed_url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
+        try:
+            er = requests.get(embed_url, params=params, headers=headers, timeout=20, allow_redirects=True)
+            if "accounts.google.com" in er.url or "ServiceLogin" in er.text[:3000]:
+                return [], [], [
+                    f"Folder is private ({folder_url}). Set sharing to 'Anyone with the link'."
+                ]
+
+            # Match Drive files, Docs, Slides, Sheets, and Subfolders
+            link_patterns = [
+                (r"https://drive\.google\.com/file/d/([a-zA-Z0-9_-]{15,})", "file"),
+                (r"https://docs\.google\.com/document/d/([a-zA-Z0-9_-]{15,})", "application/vnd.google-apps.document"),
+                (r"https://docs\.google\.com/presentation/d/([a-zA-Z0-9_-]{15,})", "application/vnd.google-apps.presentation"),
+                (r"https://docs\.google\.com/spreadsheets/d/([a-zA-Z0-9_-]{15,})", "application/vnd.google-apps.spreadsheet"),
+                (r"https://drive\.google\.com/drive/folders/([a-zA-Z0-9_-]{15,})", "folder"),
+            ]
+            for pat, kind in link_patterns:
+                for found_id in re.findall(pat, er.text):
+                    if found_id == folder_id or found_id in seen_ids:
+                        continue
+                    seen_ids.add(found_id)
+                    if kind == "folder":
+                        subfolder_ids.append(found_id)
+                    else:
+                        file_entries.append((_item_to_target_url(found_id, kind), None))
+        except requests.RequestException as exc:
+            notices.append(f"Could not read folder listing for {folder_id}: {exc}")
+
+    return file_entries, subfolder_ids, notices
+
+
+def fetch_drive_folder(folder_url: str):
+    """Fetch all readable documents inside a public Google Drive folder (up to 1 subfolder level)."""
+    meta = parse_google_drive_url(folder_url)
+    if not meta or meta.get("kind") != "folder":
+        return [], ["Invalid Google Drive folder link."]
+
+    all_entries = []
+    warnings = []
+
+    entries, subfolders, notices = _scrape_folder_items(meta["id"], meta.get("resourcekey"))
+    all_entries.extend(entries)
+    warnings.extend(notices)
+
+    # Check 1 level of subfolders if needed
+    for sub_id in subfolders[:5]:
+        if len(all_entries) >= MAX_FOLDER_FILES:
+            break
+        sub_entries, _, sub_notices = _scrape_folder_items(sub_id, meta.get("resourcekey"))
+        all_entries.extend(sub_entries)
+        warnings.extend(sub_notices)
+
+    if not all_entries:
+        if not warnings:
+            warnings.append(
+                f"No readable documents found in folder ({folder_url}). Make sure the folder is shared as 'Anyone with the link' and contains PDF/DOCX/TXT/Google Docs files."
+            )
+        return [], warnings
+
+    if len(all_entries) > MAX_FOLDER_FILES:
+        warnings.append(
+            f"Folder had {len(all_entries)} files; analyzed the first {MAX_FOLDER_FILES} files for fast processing."
+        )
+        all_entries = all_entries[:MAX_FOLDER_FILES]
+
+    # Download files concurrently for speed
+    docs = []
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        future_map = {
+            pool.submit(fetch_remote_file, url, forced_name=name): (url, name)
+            for url, name in all_entries
+        }
+        for future in as_completed(future_map):
+            doc, err = future.result()
+            if err:
+                warnings.append(err)
+            elif doc:
+                docs.append(doc)
+
+    return docs, warnings
+
+
+def fetch_remote_file(url: str, forced_name: str = None):
     """Download file from Google Drive or public URL, handling confirmation tokens."""
     meta = parse_google_drive_url(url)
     if not meta:
         return None, "Empty URL"
     if "error" in meta:
         return None, meta["error"]
+    if meta.get("kind") == "folder":
+        return None, "Unexpected folder URL inside single file fetcher."
 
     session = requests.Session()
     headers = {"User-Agent": "Mozilla/5.0 (compatible; ExamPulseAnalyzer/1.0)"}
@@ -139,16 +317,14 @@ def fetch_remote_file(url: str):
     try:
         resp = session.get(meta["download_url"], headers=headers, timeout=25, allow_redirects=True)
     except requests.RequestException as exc:
-        return None, f"Network error fetching {url}: {exc}"
+        return None, f"Network error fetching {forced_name or url}: {exc}"
 
-    # Handle Google Drive virus scan confirmation HTML page for larger files
     content_type = resp.headers.get("Content-Type", "").lower()
     if "text/html" in content_type and meta["kind"] == "gdrive":
         html_text = resp.text
         if "accounts.google.com" in resp.url or "Sign in" in html_text[:2000]:
-            return None, f"Access denied for {url}. Set Google Drive sharing to 'Anyone with the link can view'."
+            return None, f"Access denied for {forced_name or url}. Set sharing to 'Anyone with the link can view'."
 
-        # Look for confirmation token / form action
         confirm_match = re.search(r'name="confirm"\s+value="([^"]+)"', html_text)
         uuid_match = re.search(r'name="uuid"\s+value="([^"]+)"', html_text)
         if confirm_match:
@@ -164,21 +340,20 @@ def fetch_remote_file(url: str):
             content_type = resp.headers.get("Content-Type", "").lower()
 
     if resp.status_code >= 400:
-        return None, f"HTTP {resp.status_code} when fetching {url}. Ensure the file is public."
+        return None, f"HTTP {resp.status_code} when fetching {forced_name or url}. Ensure the file is public."
 
     if "text/html" in content_type and not resp.content.startswith((b"%PDF", b"PK\x03\x04")):
         if "accounts.google.com" in resp.url or "ServiceLogin" in resp.text[:3000]:
-            return None, f"File is private ({url}). Please enable 'Anyone with the link'."
-        return None, f"URL returned an HTML webpage instead of a document ({url})."
+            return None, f"File is private ({forced_name or url}). Please enable 'Anyone with the link'."
+        return None, f"Skipped '{forced_name or url}' (returned HTML instead of a readable document)."
 
-    # Extract filename if provided
     disp = resp.headers.get("Content-Disposition", "")
     filename_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)"?', disp, re.IGNORECASE)
-    filename = filename_match.group(1).strip() if filename_match else meta["label"]
+    filename = forced_name or (filename_match.group(1).strip() if filename_match else meta["label"])
 
     text = extract_text_from_bytes(resp.content, filename, content_type)
     if not text or len(text.strip()) < 30:
-        return None, f"Could not extract readable text from {filename} (it may be a scanned image PDF)."
+        return None, f"Could not extract readable text from '{filename}' (it may be a scanned image PDF)."
 
     return {"name": filename, "source": url, "text": text}, None
 
@@ -187,7 +362,6 @@ def extract_text_from_bytes(data: bytes, filename: str = "", content_type: str =
     """Extract plain text from PDF, DOCX, or TXT bytes using magic bytes + extension."""
     lower_name = filename.lower()
 
-    # PDF magic bytes or extension
     if data.startswith(b"%PDF") or lower_name.endswith(".pdf") or "pdf" in content_type:
         reader = PdfReader(io.BytesIO(data))
         pages = []
@@ -197,7 +371,6 @@ def extract_text_from_bytes(data: bytes, filename: str = "", content_type: str =
                 pages.append(txt)
         return "\n".join(pages)
 
-    # DOCX (ZIP magic bytes)
     if data.startswith(b"PK\x03\x04") or lower_name.endswith(".docx") or "wordprocessingml" in content_type:
         doc = Document(io.BytesIO(data))
         parts = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -208,7 +381,6 @@ def extract_text_from_bytes(data: bytes, filename: str = "", content_type: str =
                     parts.append(row_text)
         return "\n".join(parts)
 
-    # Plain text / CSV fallback
     for encoding in ("utf-8", "latin-1", "cp1252"):
         try:
             return data.decode(encoding)
@@ -222,8 +394,7 @@ def extract_text_from_bytes(data: bytes, filename: str = "", content_type: str =
 # ---------------------------------------------------------------------------
 
 def clean_line(text: str) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def extract_questions_from_text(text: str):
@@ -237,7 +408,6 @@ def extract_questions_from_text(text: str):
     )
 
     for ln in lines:
-        # Skip boilerplate headers/footers
         if re.match(r"^(page\s+\d+|confidential|end of paper|section\s+[a-z0-9]+|instructions?:)", ln, re.I):
             continue
 
@@ -246,7 +416,6 @@ def extract_questions_from_text(text: str):
                 merged_chunks.append(current)
             current = ln
         elif current:
-            # Join continuation lines up to reasonable length
             if len(current) < 420 and not ln.endswith((".", "?", ":")) or len(ln.split()) <= 18:
                 current = f"{current} {ln}"
             else:
@@ -262,19 +431,16 @@ def extract_questions_from_text(text: str):
     if current:
         merged_chunks.append(current)
 
-    # Also split paragraphs into sentences ending in '?' or starting with command verbs
     candidates = []
     seen = set()
 
     for chunk in merged_chunks:
-        # Clean leading numbering for display while preserving context
         stripped = re.sub(
             r"^(?:Q(?:uestion)?\s*\d+[\).:\-]?\s*|\d{1,2}[\).]\s+|\([a-zA-Z0-9]{1,3}\)\s+|[ivxIVX]{1,4}[\).]\s+)",
             "",
             chunk,
         ).strip()
 
-        # Remove trailing mark annotations like [10 marks] or (15m)
         marks_match = re.search(r"[\[(]\s*(\d{1,2})\s*(?:marks?|m|pts?)\s*[\])]", stripped, re.I)
         marks = int(marks_match.group(1)) if marks_match else None
         stripped_clean = re.sub(r"[\[(]\s*\d{1,2}\s*(?:marks?|m|pts?)\s*[\])]", "", stripped, flags=re.I).strip()
@@ -322,8 +488,6 @@ def extract_keywords_and_topics(documents):
         global_bigrams.update(bigrams)
 
     num_docs = max(len(documents), 1)
-
-    # Score candidate topic terms using frequency * document spread
     topic_scores = {}
 
     for bigram, freq in global_bigrams.most_common(60):
@@ -337,7 +501,6 @@ def extract_keywords_and_topics(documents):
     for word, freq in global_unigrams.most_common(60):
         if freq < 3:
             continue
-        # Skip single words already well represented in top bigrams
         if any(word in bg and topic_scores[bg]["freq"] >= freq * 0.55 for bg in list(topic_scores)):
             continue
         doc_presence = sum(1 for c in doc_token_counts if c[word] > 0)
@@ -345,7 +508,6 @@ def extract_keywords_and_topics(documents):
         topic_scores[word] = {"score": score, "freq": freq, "doc_presence": doc_presence}
 
     ranked = sorted(topic_scores.items(), key=lambda x: x[1]["score"], reverse=True)
-    # Deduplicate overlapping terms and keep top 8 topics
     selected_topics = []
     used_words = set()
     for term, info in ranked:
@@ -377,11 +539,9 @@ def analyze_with_nlp(documents):
     """Run statistical NLP question estimation and generate chart-ready metrics."""
     num_docs = len(documents)
     all_questions = []
-    per_doc_questions = []
 
     for idx, doc in enumerate(documents):
         qs = extract_questions_from_text(doc["text"])
-        per_doc_questions.append({"doc": doc["name"], "questions": qs})
         for q in qs:
             q_copy = dict(q)
             q_copy["doc_index"] = idx
@@ -410,24 +570,20 @@ def analyze_with_nlp(documents):
 
     for term, info in selected_topics:
         terms = term.split()
-        # Calculate per-document appearance intensity
         doc_hits = []
-        for idx, counts in enumerate(doc_token_counts):
+        for counts in doc_token_counts:
             hit_count = min(counts[w] for w in terms) if len(terms) > 1 else counts[terms[0]]
             doc_hits.append(hit_count)
 
-        # Recency & cycle bonus: appeared in recent docs OR recurring across >50% of docs
         docs_present = sum(1 for h in doc_hits if h > 0)
         presence_ratio = docs_present / num_docs
         norm_score = info["score"] / max_raw_score
 
-        # Realistic probability range: 38% to 95%
         probability = round(min(95, max(38, 36 + (norm_score * 38) + (presence_ratio * 21))))
 
-        # Recurrence trend description
         if num_docs > 1:
             if doc_hits[-1] == 0 and docs_present >= 1:
-                reason = f"Due for rotation: appeared in {docs_present}/{num_docs} earlier papers but skipped the latest."
+                reason = f"Due for rotation: appeared in {docs_present}/{num_docs} earlier papers."
                 probability = min(96, probability + 5)
             elif docs_present == num_docs:
                 reason = f"Core recurring topic: appeared in every analyzed document ({docs_present}/{num_docs})."
@@ -446,10 +602,8 @@ def analyze_with_nlp(documents):
             "reason": reason,
         })
 
-    # Sort topics by probability descending
     topic_results.sort(key=lambda t: t["probability"], reverse=True)
 
-    # Normalize distribution weightage (%) so doughnut chart sums cleanly to 100%
     total_prob = sum(t["probability"] for t in topic_results) or 1
     running_sum = 0
     for i, t in enumerate(topic_results):
@@ -460,20 +614,14 @@ def analyze_with_nlp(documents):
             t["weightage"] = w
             running_sum += w
 
-    # Map extracted questions to topics and score predicted questions
     predicted_questions = []
     used_q_texts = set()
 
     for topic_obj in topic_results:
         kw_parts = topic_obj["raw_term"].split()
-        matching_qs = []
-        for q in all_questions:
-            q_low = q["text"].lower()
-            if all(p in q_low for p in kw_parts):
-                matching_qs.append(q)
+        matching_qs = [q for q in all_questions if all(p in q["text"].lower() for p in kw_parts)]
 
         if matching_qs:
-            # Take up to 2 strongest matching questions per topic
             for q in matching_qs[:2]:
                 if q["text"] in used_q_texts:
                     continue
@@ -489,7 +637,6 @@ def analyze_with_nlp(documents):
                     "reasoning": topic_obj["reason"],
                 })
         else:
-            # Synthesize a predicted question template if document was lecture notes/syllabus without '?' lines
             synthesized = f"Explain the core principles of {topic_obj['topic']} and discuss its practical applications with relevant examples."
             predicted_questions.append({
                 "question": synthesized,
@@ -504,13 +651,10 @@ def analyze_with_nlp(documents):
     predicted_questions.sort(key=lambda x: x["probability"], reverse=True)
     predicted_questions = predicted_questions[:15]
 
-    # Build trend chart data (top 5 topics across documents)
-    trend_datasets = []
-    for t in topic_results[:5]:
-        trend_datasets.append({
-            "label": t["topic"],
-            "data": t["doc_hits"],
-        })
+    trend_datasets = [
+        {"label": t["topic"], "data": t["doc_hits"]}
+        for t in topic_results[:5]
+    ]
 
     return {
         "summary": {
@@ -532,9 +676,10 @@ def analyze_with_nlp(documents):
 
 def enhance_with_gemini(documents, nlp_result, api_key: str):
     """Optionally refine predicted questions & topic probabilities using Gemini 3.8 Flash."""
-    combined_snippets = []
-    for doc in documents:
-        combined_snippets.append(f"=== DOCUMENT: {doc['name']} ===\n{doc['text'][:6000]}")
+    combined_snippets = [
+        f"=== DOCUMENT: {doc['name']} ===\n{doc['text'][:6000]}"
+        for doc in documents
+    ]
     corpus = "\n\n".join(combined_snippets)[:24000]
 
     prompt = (
@@ -566,7 +711,6 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
 
     if parsed.get("topics") and parsed.get("predicted_questions"):
         topics = parsed["topics"][:8]
-        # Preserve doc_hits for trend chart by matching or falling back
         existing_hits = {t["topic"].lower(): t.get("doc_hits", [1] * len(documents)) for t in nlp_result["topics"]}
         for t in topics:
             t["probability"] = int(min(98, max(20, t.get("probability", 65))))
@@ -575,7 +719,6 @@ def enhance_with_gemini(documents, nlp_result, api_key: str):
             t["docs_present"] = t.get("docs_present", len(documents))
             t["doc_hits"] = existing_hits.get(t["topic"].lower(), [1] * len(documents))
 
-        # Re-normalize weightage to 100
         total_w = sum(t["weightage"] for t in topics) or 1
         acc = 0
         for i, t in enumerate(topics):
@@ -618,14 +761,19 @@ def api_analyze():
     documents = []
     warnings = []
 
-    # 1. Fetch Google Drive / URL links
+    # 1. Fetch Google Drive Folders, Files, or Direct URLs
     links = [ln.strip() for ln in drive_links_raw.splitlines() if ln.strip()]
     for url in links:
-        doc, err = fetch_remote_file(url)
-        if err:
-            warnings.append(err)
-        elif doc:
-            documents.append(doc)
+        if extract_folder_id(url):
+            folder_docs, folder_warnings = fetch_drive_folder(url)
+            documents.extend(folder_docs)
+            warnings.extend(folder_warnings)
+        else:
+            doc, err = fetch_remote_file(url)
+            if err:
+                warnings.append(err)
+            elif doc:
+                documents.append(doc)
 
     # 2. Parse local uploaded files
     for f in uploaded_files:
@@ -644,7 +792,7 @@ def api_analyze():
 
     if not documents:
         return jsonify({
-            "error": "No readable documents were loaded. Check your Google Drive link sharing ('Anyone with the link') or upload a PDF/DOCX/TXT file.",
+            "error": "No readable documents were loaded. Check your Google Drive sharing ('Anyone with the link') or upload a PDF/DOCX/TXT file.",
             "warnings": warnings,
         }), 400
 
@@ -662,7 +810,7 @@ def api_analyze():
 
 @app.route("/api/demo", methods=["GET"])
 def api_demo():
-    """Return analysis of realistic sample past-year papers so users can preview immediately."""
+    """Return analysis of realistic sample past-year papers."""
     demo_docs = [
         {
             "name": "Past_Paper_2023.txt",
