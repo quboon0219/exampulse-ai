@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ExamPulse — Google Drive Question Analyzer & Predictor</title>
+  <title>ExamPulse — Google Drive Folder & PDF OCR Question Predictor</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
@@ -15,7 +15,6 @@
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen font-sans antialiased">
 
-  <!-- Top Navbar -->
   <header class="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 no-print">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
@@ -26,7 +25,7 @@
         </div>
         <div>
           <h1 class="text-lg font-bold tracking-tight text-white">ExamPulse AI</h1>
-          <p class="text-xs text-slate-400">Google Drive Question Extraction & Out-Probability Forecaster</p>
+          <p class="text-xs text-slate-400">Google Drive Folder + Auto-OCR Question Forecaster</p>
         </div>
       </div>
 
@@ -49,34 +48,37 @@
 
   <main class="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8">
 
-    <!-- Input Card -->
     <section class="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl no-print">
       <div class="flex flex-col md:flex-row md:items-center justify-between gap-2 mb-5">
         <div>
-          <h2 class="text-base font-semibold text-white">1. Upload Google Drive Links or Past Papers</h2>
+          <h2 class="text-base font-semibold text-white">1. Paste Google Drive Folder / File Links</h2>
           <p class="text-xs text-slate-400 mt-0.5">
-            Set Drive links to <span class="text-indigo-400 font-medium">"Anyone with the link can view"</span>. Supports PDF, DOCX, TXT, Google Docs & Slides.
+            Set Drive folder or files to <span class="text-indigo-400 font-medium">"Anyone with the link can view"</span>. Scanned PDFs & images are automatically read with OCR.
           </p>
         </div>
         <span class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 w-fit">
-          Auto-Analysis Ready
+          Folder Scan + Auto-OCR Active
         </span>
       </div>
 
       <form id="analyzeForm" class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <!-- Google Drive Links -->
         <div class="lg:col-span-7 space-y-2">
-          <label class="block text-xs font-medium text-slate-300">Google Drive / Docs Links (one per line)</label>
+          <label class="block text-xs font-medium text-slate-300">Google Drive Folder, File, or Docs Links (one per line)</label>
           <textarea id="driveLinks" rows="5"
-            placeholder="https://drive.google.com/file/d/1A2B3C.../view?usp=sharing&#10;https://docs.google.com/document/d/4D5E6F.../edit?usp=sharing"
+            placeholder="https://drive.google.com/drive/folders/1A2B3C...?usp=sharing&#10;https://drive.google.com/file/d/4D5E6F.../view?usp=sharing"
             class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
 
           <details class="text-xs text-slate-400 pt-1">
-            <summary class="cursor-pointer hover:text-slate-200 select-none">Optional: Paste extra text or add Gemini API key for deep AI synthesis</summary>
+            <summary class="cursor-pointer hover:text-slate-200 select-none">Optional: OCR & AI API Keys (for large scanned PDFs) or extra text</summary>
             <div class="mt-3 space-y-3 bg-slate-950/70 p-3.5 rounded-xl border border-slate-800">
               <div>
-                <label class="block text-xs font-medium text-slate-300 mb-1">Gemini API Key (Optional — leave blank for built-in NLP engine)</label>
-                <input id="geminiKey" type="password" placeholder="AIza..."
+                <label class="block text-xs font-medium text-slate-300 mb-1">Gemini API Key (Recommended for large/multi-page scanned PDFs)</label>
+                <input id="geminiKey" type="password" placeholder="AIza... (optional)"
+                  class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-300 mb-1">OCR.space API Key (Optional — leave blank to use built-in free OCR)</label>
+                <input id="ocrKey" type="password" placeholder="K8... (optional)"
                   class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               </div>
               <div>
@@ -88,40 +90,39 @@
           </details>
         </div>
 
-        <!-- Local File Upload + Submit -->
         <div class="lg:col-span-5 flex flex-col justify-between gap-4">
           <div>
-            <label class="block text-xs font-medium text-slate-300 mb-2">Or Upload Files Directly (PDF, DOCX, TXT)</label>
+            <label class="block text-xs font-medium text-slate-300 mb-2">Or Upload Files Directly (PDF, DOCX, TXT, JPG, PNG)</label>
             <label for="fileInput"
               class="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 hover:border-indigo-500 rounded-xl p-5 bg-slate-950/60 cursor-pointer transition text-center">
               <svg class="w-8 h-8 text-indigo-400 mb-2" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
               </svg>
-              <span class="text-xs font-medium text-slate-200">Click to select past papers / notes</span>
+              <span class="text-xs font-medium text-slate-200">Click to select past papers / scans</span>
               <span id="fileCountLabel" class="text-[11px] text-slate-500 mt-1">Multiple files supported</span>
-              <input id="fileInput" type="file" multiple accept=".pdf,.docx,.txt,.csv" class="hidden" />
+              <input id="fileInput" type="file" multiple accept=".pdf,.docx,.txt,.csv,.jpg,.jpeg,.png,.webp" class="hidden" />
             </label>
           </div>
 
           <button id="submitBtn" type="submit"
             class="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.99] text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition flex items-center justify-center gap-2">
-            <span id="submitBtnText">Analyze & Estimate Questions</span>
+            <span id="submitBtnText">Scan Folder, Run OCR & Predict</span>
           </button>
         </div>
       </form>
 
-      <!-- Status / Warnings -->
       <div id="alertBox" class="hidden mt-4 rounded-xl p-3.5 text-xs border"></div>
     </section>
 
-    <!-- Results Dashboard (Hidden until analyzed) -->
     <section id="resultsSection" class="hidden space-y-6">
 
-      <!-- KPI Row -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4">
           <p class="text-xs text-slate-400">Documents Analyzed</p>
-          <p id="kpiDocs" class="text-2xl font-bold text-white mt-1">0</p>
+          <div class="flex items-baseline gap-2 mt-1">
+            <p id="kpiDocs" class="text-2xl font-bold text-white">0</p>
+            <span id="kpiOcr" class="text-[11px] text-emerald-400"></span>
+          </div>
         </div>
         <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4">
           <p class="text-xs text-slate-400">Questions Extracted</p>
@@ -140,22 +141,17 @@
         </div>
       </div>
 
-      <!-- Charts Row -->
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <!-- Bar Chart: Topic Out-Probability % -->
         <div class="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-5">
-          <div class="flex items-center justify-between mb-4">
-            <div>
-              <h3 class="text-sm font-semibold text-white">Estimated Topic Out-Probability (%)</h3>
-              <p class="text-xs text-slate-400">Likelihood each topic appears in the upcoming exam</p>
-            </div>
+          <div class="mb-4">
+            <h3 class="text-sm font-semibold text-white">Estimated Topic Out-Probability (%)</h3>
+            <p class="text-xs text-slate-400">Likelihood each topic appears in the upcoming exam</p>
           </div>
           <div class="h-72">
             <canvas id="probabilityChart"></canvas>
           </div>
         </div>
 
-        <!-- Doughnut Chart: Predicted Marks Weightage -->
         <div class="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5">
           <div class="mb-4">
             <h3 class="text-sm font-semibold text-white">Predicted Exam Weightage (%)</h3>
@@ -167,7 +163,6 @@
         </div>
       </div>
 
-      <!-- Trend Line Chart -->
       <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
         <div class="mb-4">
           <h3 class="text-sm font-semibold text-white">Topic Frequency Trend Across Analyzed Papers</h3>
@@ -178,7 +173,6 @@
         </div>
       </div>
 
-      <!-- Predicted Questions Table / Cards -->
       <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
           <div>
@@ -256,8 +250,8 @@
       submitBtn.disabled = isLoading;
       demoBtn.disabled = isLoading;
       submitBtnText.innerHTML = isLoading
-        ? `<svg class="animate-spin h-4 w-4 text-white inline mr-1" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg> Fetching & Analyzing...`
-        : "Analyze & Estimate Questions";
+        ? `<svg class="animate-spin h-4 w-4 text-white inline mr-1" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg> Fetching Folder & Running OCR...`
+        : "Scan Folder, Run OCR & Predict";
     }
 
     form.addEventListener("submit", async (e) => {
@@ -268,6 +262,7 @@
       fd.append("drive_links", document.getElementById("driveLinks").value);
       fd.append("pasted_text", document.getElementById("pastedText").value);
       fd.append("gemini_key", document.getElementById("geminiKey").value);
+      fd.append("ocr_key", document.getElementById("ocrKey").value);
       for (const f of fileInput.files) {
         fd.append("files", f);
       }
@@ -281,7 +276,7 @@
           return;
         }
         if (data.warnings && data.warnings.length) {
-          showAlert("Analysis completed with some link/file notices:", "warning", data.warnings);
+          showAlert("Analysis completed with notices:", "warning", data.warnings);
         }
         renderDashboard(data);
       } catch (err) {
@@ -313,15 +308,7 @@
       if (!latestData) return;
       const rows = [["Rank", "Topic", "Question Type", "Probability (%)", "Estimated Marks", "Predicted Question", "Reasoning"]];
       latestData.predicted_questions.forEach((q, idx) => {
-        rows.push([
-          idx + 1,
-          q.topic,
-          q.type,
-          q.probability,
-          q.estimated_marks,
-          q.question,
-          q.reasoning
-        ]);
+        rows.push([idx + 1, q.topic, q.type, q.probability, q.estimated_marks, q.question, q.reasoning]);
       });
       const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
       const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
@@ -337,8 +324,10 @@
       exportCsvBtn.disabled = false;
       printBtn.disabled = false;
 
-      // KPIs
       document.getElementById("kpiDocs").textContent = data.summary.documents_analyzed;
+      document.getElementById("kpiOcr").textContent = data.summary.ocr_documents > 0
+        ? `(${data.summary.ocr_documents} via OCR)`
+        : "";
       document.getElementById("kpiQuestions").textContent = data.summary.questions_extracted;
       document.getElementById("kpiTopTopic").textContent = data.summary.top_topic;
       document.getElementById("kpiTopProb").textContent = `${data.summary.top_probability}%`;
@@ -364,62 +353,35 @@
         type: "bar",
         data: {
           labels,
-          datasets: [{
-            label: "Estimated Out Probability (%)",
-            data: probs,
-            backgroundColor: barColors,
-            borderRadius: 6,
-          }]
+          datasets: [{ label: "Estimated Out Probability (%)", data: probs, backgroundColor: barColors, borderRadius: 6 }]
         },
         options: {
           indexAxis: "y",
           responsive: true,
           maintainAspectRatio: false,
           scales: {
-            x: {
-              min: 0,
-              max: 100,
-              grid: { color: "rgba(148, 163, 184, 0.1)" },
-              ticks: { color: "#94a3b8", callback: v => v + "%" }
-            },
-            y: {
-              grid: { display: false },
-              ticks: { color: "#e2e8f0", font: { size: 11 } }
-            }
+            x: { min: 0, max: 100, grid: { color: "rgba(148, 163, 184, 0.1)" }, ticks: { color: "#94a3b8", callback: v => v + "%" } },
+            y: { grid: { display: false }, ticks: { color: "#e2e8f0", font: { size: 11 } } }
           },
-          plugins: {
-            legend: { display: false },
-            tooltip: { callbacks: { label: ctx => ` ${ctx.raw}% probability` } }
-          }
+          plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => ` ${ctx.raw}% probability` } } }
         }
       });
 
-      const palette = [
-        "#6366f1", "#10b981", "#f59e0b", "#ec4899",
-        "#06b6d4", "#8b5cf6", "#f97316", "#64748b"
-      ];
+      const palette = ["#6366f1", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6", "#f97316", "#64748b"];
 
       if (weightChartInstance) weightChartInstance.destroy();
       weightChartInstance = new Chart(document.getElementById("weightageChart"), {
         type: "doughnut",
         data: {
           labels,
-          datasets: [{
-            data: weights,
-            backgroundColor: palette.slice(0, labels.length),
-            borderColor: "#0f172a",
-            borderWidth: 2
-          }]
+          datasets: [{ data: weights, backgroundColor: palette.slice(0, labels.length), borderColor: "#0f172a", borderWidth: 2 }]
         },
         options: {
           responsive: true,
           maintainAspectRatio: false,
           cutout: "62%",
           plugins: {
-            legend: {
-              position: "right",
-              labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } }
-            },
+            legend: { position: "right", labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } } },
             tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${ctx.raw}% weightage` } }
           }
         }
@@ -451,14 +413,9 @@
               ticks: { color: "#94a3b8", precision: 0 },
               title: { display: true, text: "Keyword Mentions", color: "#64748b", font: { size: 11 } }
             },
-            x: {
-              grid: { color: "rgba(148, 163, 184, 0.08)" },
-              ticks: { color: "#cbd5e1", font: { size: 11 } }
-            }
+            x: { grid: { color: "rgba(148, 163, 184, 0.08)" }, ticks: { color: "#cbd5e1", font: { size: 11 } } }
           },
-          plugins: {
-            legend: { labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } } }
-          }
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } } } }
         }
       });
     }
